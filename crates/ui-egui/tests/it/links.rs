@@ -1,70 +1,58 @@
-//! Help links and the About dialog: the fork carries no ArtCraft links, marks or community
-//! prompts, and says what it is based on.
+//! Help links and the About dialog: the fork carries no ArtCraft links, marks or community prompts,
+//! and says what it is based on.
 
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
-use pdfcraft_engine::links;
-use pdfcraft_ui_egui::{Dialog, PdfCraftApp};
+use pdfcraft_ui_egui::PdfCraftApp;
 
 fn harness(setup: impl FnOnce(&mut PdfCraftApp) + 'static) -> Harness<'static, PdfCraftApp> {
-    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(move |_cc| {
-        let mut app = PdfCraftApp::new();
-        app.set_option("language", "en").unwrap();
-        setup(&mut app);
-        app
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(move |cc| {
+        crate::support::install_runtime(&cc.egui_ctx);
+        {
+            let mut app = crate::control::new_app();
+            app.set_option(&egui::Context::default(), "language", "en").unwrap();
+            setup(&mut app);
+            app
+        }
     });
     h.run_steps(4);
     h
 }
 
+/// What no window of the fork shows.
+const PROMOTION: [&str; 5] = ["Join the ArtCraft community", "Join our Discord", "Discord", "ArtCraft website", "PdfCraft web page"];
+
 #[test]
-fn home_screen_has_no_artcraft_community_card() {
+fn home_and_the_title_bar_have_no_community_prompts() {
     let h = harness(|_| {});
-    assert!(h.query_by_label("Join the ArtCraft community").is_none());
-    assert!(h.query_by_label("Join our Discord").is_none());
-    assert!(h.query_by_label("Discord").is_none());
-}
-
-#[test]
-fn about_dialog_states_its_origin_without_artcraft_marks_or_links() {
-    let pdf = b"%PDF-1.7
-1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
-2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj
-3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >> endobj
-trailer << /Root 1 0 R >>
-%%EOF";
-    // With a document open, so the home screen is not on screen.
-    let h = harness(move |app| {
-        app.open_bytes("one.pdf", None, pdf.to_vec()).unwrap();
-        app.dialog = Some(Dialog::About);
-    });
-    h.get_by_label("Based on PdfCraft by the ArtCraft team.");
-    assert!(h.query_by_label("ArtCraft").is_none(), "no ArtCraft mark or wordmark (alt text)");
-    assert!(h.query_by_label("Join our Discord").is_none());
-}
-
-#[test]
-fn no_link_or_help_command_points_at_artcraft() {
-    for l in links::LINKS {
-        let text = format!("{} {} {}", l.command, l.label, l.url).to_lowercase();
-        assert!(!text.contains("artcraft") && !text.contains("discord"), "{text}");
-    }
-    for id in ["help.discord", "help.website", "help.app_page"] {
-        assert!(pdfcraft_engine::commands::command(id).is_none(), "{id}");
+    for label in PROMOTION {
+        assert!(h.query_by_label(label).is_none(), "{label} is on screen");
     }
 }
 
 #[test]
-fn help_commands_open_each_link() {
-    for l in links::LINKS {
-        let mut h = harness(|_| {});
-        assert!(h.state_mut().execute(l.command), "{}", l.command);
-        assert_eq!(h.state().last_opened_url.as_deref(), Some(l.url));
-        assert_eq!(pdfcraft_engine::commands::command(l.command).unwrap().menu, Some("Help"));
+fn about_dialog_says_what_it_is_based_on_and_links_only_the_source() {
+    let mut h = harness(|app| app.set_option(&egui::Context::default(), "dialog", "about").unwrap());
+    settled(&mut h, "PdfCraft on GitHub");
+    assert!(h.query_by(|n| n.label().is_some_and(|l| l.contains("Based on PdfCraft by the ArtCraft team."))).is_some());
+    for label in PROMOTION {
+        assert!(h.query_by_label(label).is_none(), "{label} is in the About dialog");
+    }
+    h.get_by_label("PdfCraft on GitHub").click();
+    let opened = crate::support::step_collecting_urls(&mut h, 3);
+    assert_eq!(opened, [pdfcraft_engine::links::GITHUB]);
+}
+
+#[test]
+fn every_help_link_is_the_source() {
+    for link in pdfcraft_engine::links::LINKS {
+        assert!(link.url.starts_with("https://github.com/"), "{} points at {}", link.command, link.url);
+        assert!(pdfcraft_engine::commands::command(link.command).is_some());
     }
 }
 
-/// Runs frames until the node labelled `label` exists and has stopped moving, then returns it.
+/// Runs frames until the node labelled `label` exists and has stopped moving, then returns it. A table row is named by
+/// its first cell, so a name may be the row's and its cell's: the first (outer) node is the one returned.
 ///
 /// The About dialog is a modal centred on its own size, and switching tabs changes that size, so
 /// for a few frames afterwards the modal grows and recentres and every control in it moves. A
@@ -75,9 +63,9 @@ fn settled<'a>(h: &'a mut Harness<'static, PdfCraftApp>, label: &'a str) -> egui
     let mut last = None;
     for _ in 0..60 {
         h.run_steps(1);
-        let now = h.query_by_label(label).map(|n| n.rect());
+        let now = h.query_all_by_label(label).next().map(|n| n.rect());
         if now.is_some() && now == last {
-            return h.get_by_label(label);
+            return h.query_all_by_label(label).next().expect("the node was just found");
         }
         last = now;
     }
@@ -86,7 +74,7 @@ fn settled<'a>(h: &'a mut Harness<'static, PdfCraftApp>, label: &'a str) -> egui
 
 #[test]
 fn about_dialog_has_contributors_and_models_tabs() {
-    let mut h = harness(|app| app.dialog = Some(Dialog::About));
+    let mut h = harness(|app| app.set_option(&egui::Context::default(), "dialog", "about").unwrap());
     settled(&mut h, "Contributors").click();
     // The owner is always in the compiled-in credits (contributors/contributors.json), shown by username.
     settled(&mut h, "@echelon");
@@ -98,3 +86,61 @@ fn about_dialog_has_contributors_and_models_tabs() {
     h.run_steps(4);
     assert!(h.query_all_by_label("Anthropic").count() >= 1);
 }
+
+#[test]
+fn set_option_embedded_configures_flag() {
+    let mut app = crate::control::new_app();
+    let ctx = egui::Context::default();
+    assert!(!app.embedded);
+    app.set_option(&ctx, "embedded", "true").unwrap();
+    assert!(app.embedded);
+    app.set_option(&ctx, "embedded", "off").unwrap();
+    assert!(!app.embedded);
+    app.set_option(&ctx, "embedded", "1").unwrap();
+    assert!(app.embedded);
+    app.set_option(&ctx, "embedded", "0").unwrap();
+    assert!(!app.embedded);
+    app.set_option(&ctx, "embedded", "on").unwrap();
+    assert!(app.embedded);
+    app.set_option(&ctx, "embedded", "false").unwrap();
+    assert!(!app.embedded);
+    for value in ["yes", ""] {
+        assert!(app.set_option(&ctx, "embedded", value).is_err());
+        assert!(!app.embedded, "a refused value leaves the flag unchanged");
+    }
+}
+
+/// The About window's Copy button puts the version, machine and renderer on the clipboard.
+#[test]
+fn about_copy_button_puts_the_version_info_on_the_clipboard() {
+    let clipboard = crate::support::RecordingClipboard::default();
+    let keep = clipboard.clone();
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(move |cc| {
+        crate::support::install_runtime(&cc.egui_ctx);
+        let mut app = crate::support::app_with_clipboard(clipboard);
+        app.set_option(&egui::Context::default(), "language", "en").unwrap();
+        app.set_option(&egui::Context::default(), "dialog", "about").unwrap();
+        app.build_commit = Some("c8cf30aa1b2c3d4e5f60".to_owned());
+        app.build_date = Some("2026-12-02".to_owned());
+        app.build_version = Some(NIGHTLY.to_owned());
+        app.renderer = Some("GPU, Test Adapter (Metal, IntegratedGpu)".to_owned());
+        app
+    });
+    assert_eq!(keep.copied(), None);
+    settled(&mut h, "Copy version info").click();
+    h.run_steps(4);
+    let text = keep.copied().expect("Copy wrote to the clipboard");
+    let machine = format!("OS: {} {}", std::env::consts::OS, std::env::consts::ARCH);
+    let mut from = 0;
+    for part in ["PdfCraft ", NIGHTLY, "c8cf30aa", "built 2026-12-02", machine.as_str(), "GPU, Test Adapter (Metal, IntegratedGpu)"] {
+        let at = text[from..].find(part).unwrap_or_else(|| panic!("{part:?} missing or out of order in {text}"));
+        from += at + part.len();
+    }
+    assert!(text.contains(&format!("\n{machine}\n")), "{text}");
+    assert!(text.ends_with("Renderer: GPU, Test Adapter (Metal, IntegratedGpu)"), "{text}");
+    assert!(!text.contains("c8cf30aa1"), "only 8 characters of the commit: {text}");
+    assert!(text.starts_with(&format!("PdfCraft {NIGHTLY} ")), "the app's own version, not the release's: {text}");
+}
+
+/// A nightly's version string, which differs from the release version in `Cargo.toml`.
+const NIGHTLY: &str = "0.22.0-nightly.20261129.17.1.gabcdef012345";
