@@ -62,8 +62,8 @@ mod window_placement;
 #[path = "windows_manifest.rs"]
 mod windows_manifest;
 
-/// Freedesktop app id: the `.desktop` file name and the hicolor icon name.
-const APP_ID: &str = "ai.storyteller.pdfcraft";
+/// App id of the running app (window class, taskbar id). Freedesktop: the `.desktop` file name; the icon files keep the upstream name.
+const APP_ID: &str = if pdfcraft_engine::links::THINECRAFT_BUNDLE { "io.thinecraft.pdfcraft" } else { "ai.storyteller.pdfcraft" };
 const NIGHTLY_APP_ID: &str = "ai.storyteller.pdfcraft.nightly";
 
 /// The app icon (assets/app-icon/README.md). macOS gets the version on Apple's icon grid, with a
@@ -336,7 +336,7 @@ fn main() -> eframe::Result {
             let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("pdfcraft: {report}\n"));
         }
     }));
-    let mut startup = startup::Arguments::parse_for_profile(raw_args.into_iter().map(|a| a.to_string_lossy().into_owned()), is_nightly());
+    let mut startup = startup::Arguments::parse(raw_args.into_iter().map(|a| a.to_string_lossy().into_owned()));
     if startup.version {
         return print_and_exit(&format!("pdfcraft {}", pdfcraft_engine::build_info::version()));
     }

@@ -328,7 +328,7 @@ impl LiveConfig {
             launch: None,
             launch_timeout: shared::LAUNCH_TIMEOUT,
             allowed: allowed_now,
-            default_folder: shared::default_folder(APP_NAME),
+            default_folder: pdfcraft_engine::links::agent_folder(shared::default_folder(APP_NAME)),
         }
     }
 }

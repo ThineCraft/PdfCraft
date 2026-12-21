@@ -3,10 +3,38 @@
 use icu_properties::props::Script;
 use std::path::{Path, PathBuf};
 
-/// The app's name in the upstream repository's URL (`github.com/storytold/{APP}`).
+/// The app's machine name (`pdfcraft`).
 pub const APP: &str = "pdfcraft";
 
-pub const GITHUB: &str = "https://github.com/storytold/pdfcraft";
+pub const GITHUB: &str = "https://github.com/ThineCraft/PdfCraft";
+
+/// Whether this is the build that ships inside the ThineCraft desktop installer (cargo feature
+/// `thinecraft-bundle`): no update check at start, the ThineCraft app id and agent folder.
+pub const THINECRAFT_BUNDLE: bool = cfg!(feature = "thinecraft-bundle");
+
+/// The default agent folder of this build, given the framework's default
+/// (`Documents/ArtCraft/Agents/PdfCraft`): the bundle build keeps it with the other ThineCraft
+/// apps, in `Documents/ThineCraft/Agents/PdfCraft`.
+pub fn agent_folder(framework_default: Option<PathBuf>) -> Option<PathBuf> {
+    rebrand_agent_folder(framework_default, THINECRAFT_BUNDLE)
+}
+
+fn rebrand_agent_folder(default: Option<PathBuf>, bundle: bool) -> Option<PathBuf> {
+    let path = default?;
+    if !bundle {
+        return Some(path);
+    }
+    let rebranded = (|| {
+        let name = path.file_name()?;
+        let agents = path.parent()?;
+        let suite = agents.parent()?;
+        let documents = suite.parent()?;
+        let shaped = agents.file_name()? == "Agents" && suite.file_name()? == "ArtCraft";
+        shaped.then(|| documents.join("ThineCraft").join("Agents").join(name))
+    })();
+    // a folder that isn't the framework's default shape is left alone
+    Some(rebranded.unwrap_or(path))
+}
 
 /// A link and the registry command that opens it.
 #[derive(Clone, Copy, Debug)]

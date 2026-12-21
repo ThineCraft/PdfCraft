@@ -80,3 +80,7 @@ winresource = "0.1"
 
 [target.'cfg(windows)'.dependencies]
 craft-update = { workspace = true }
+
+[features]
+# The build that ships inside the ThineCraft desktop installer: no update check at start, app id io.thinecraft.pdfcraft, agent folder Documents\ThineCraft\Agents\PdfCraft.
+thinecraft-bundle = ["pdfcraft-ui-egui/thinecraft-bundle", "pdfcraft-engine/thinecraft-bundle"]

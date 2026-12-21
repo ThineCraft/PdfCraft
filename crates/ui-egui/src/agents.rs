@@ -8,7 +8,7 @@
 //! PdfCraft supplies its agent settings (`agents.json`, [`crate::agent_settings`]), answers the
 //! requests with its own control methods ([`crate::control`]) and holds every file they open or
 //! save to the agent folders ([`crate::agent_scope`]): those set in Preferences › AI Integrations,
-//! or `Documents/ArtCraft/Agents/PdfCraft` for an empty one. Without a folder of a kind, that kind
+//! or `Documents/ArtCraft/Agents/PdfCraft` (`Documents/ThineCraft/Agents/PdfCraft` in the ThineCraft bundle build) for an empty one. Without a folder of a kind, that kind
 //! of access is refused.
 
 use std::path::{Path, PathBuf};
@@ -90,7 +90,7 @@ impl Agents {
             connect_agents,
             save,
             guard_for,
-            default_folder: craft::control::agents::default_folder(APP_NAME),
+            default_folder: pdfcraft_engine::links::agent_folder(craft::control::agents::default_folder(APP_NAME)),
         }
     }
 
@@ -285,6 +285,24 @@ mod tests {
         let agents = Agents::new(dir.to_path_buf(), "PdfCraft test".into(), AgentSwitch::fixed(false, false), read_prefs(dir), save, guard_for);
         app.with_agents(agents);
         app
+    }
+
+    // The bundle build keeps agent files with the other ThineCraft apps; the plain build keeps the upstream folder.
+    #[test]
+    fn the_default_agent_folder_follows_the_build() {
+        let dir = std::env::temp_dir().join(format!("pdfcraft-agents-folder-{}", std::process::id()));
+        let agents = Agents::new(
+            dir.clone(),
+            "PdfCraft test".into(),
+            AgentSwitch::fixed(false, false),
+            read_prefs(&dir),
+            Box::new(|_| Ok(())),
+            Box::new(|_| Ok(agent_scope::deny_all())),
+        );
+        let Some(folder) = agents.default_folder.as_deref() else { return };
+        let parts: Vec<_> = folder.components().rev().take(3).map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+        let want = if cfg!(feature = "thinecraft-bundle") { ["PdfCraft", "Agents", "ThineCraft"] } else { ["PdfCraft", "Agents", "ArtCraft"] };
+        assert_eq!(parts, want);
     }
 
     fn consent(app: &PdfCraftApp, dir: &Path) -> (bool, bool) {

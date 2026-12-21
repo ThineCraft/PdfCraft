@@ -28,22 +28,15 @@ impl Arguments {
         !self.new_window && !self.files.is_empty() && self.options.is_empty() && self.control_port.is_none() && !self.create_images && !self.two_paged
     }
 
-    /// Launcher-provided filenames follow a delimiter, not the ordinary option parser. Direct
-    /// Nightly launches still accept the normal application options before a delimiter.
-    pub fn parse_for_profile(args: impl IntoIterator<Item = String>, nightly: bool) -> Self {
-        if nightly { Self::parse_impl(args, true) } else { Self::parse(args) }
-    }
-
+    /// Parses the launch arguments in every build. `--` ends option parsing: launchers (the ThineCraft
+    /// desktop apps start `pdfcraft.exe -- <path>`) put filenames after it, and everything there is a
+    /// file, names that start with `-` included. Options before it work as usual.
     pub fn parse(args: impl IntoIterator<Item = String>) -> Self {
-        Self::parse_impl(args, false)
-    }
-
-    fn parse_impl(args: impl IntoIterator<Item = String>, literal_separator: bool) -> Self {
         let mut parsed = Self::default();
         let mut args = args.into_iter();
         while let Some(a) = args.next() {
             match a.as_str() {
-                "--" if literal_separator => {
+                "--" => {
                     parsed.files.extend(args.map(craft::platform::default_app::path_from_arg));
                     break;
                 }
@@ -141,14 +134,47 @@ mod tests {
     }
 
     #[test]
-    fn nightly_delimiter_keeps_launcher_file_names_literal() {
-        let parsed = Arguments::parse_for_profile(["--", "--two-paged", "document.pdf"].map(str::to_owned), true);
+    fn delimiter_keeps_launcher_file_names_literal() {
+        let parsed = parse(&["--", "--two-paged", "document.pdf"]);
         assert_eq!(parsed.files, ["--two-paged", "document.pdf"]);
         assert!(!parsed.two_paged);
         assert!(parsed.options.is_empty());
-        let direct = Arguments::parse_for_profile(["--two-paged", "document.pdf"].map(str::to_owned), true);
+        let direct = parse(&["--two-paged", "document.pdf"]);
         assert!(direct.two_paged);
         assert_eq!(direct.files, ["document.pdf"]);
+    }
+
+    #[test]
+    fn delimiter_ends_option_parsing_and_everything_after_it_is_a_file() {
+        assert_eq!(parse(&["--", "a.pdf"]).files, ["a.pdf"]);
+        assert_eq!(parse(&["--", "--b.pdf"]).files, ["--b.pdf"]);
+        assert_eq!(parse(&["--", "-c.pdf"]).files, ["-c.pdf"]);
+        // names that look like options, `--` itself and the early-exit flags stay files after it
+        let literal = parse(&["--", "--version", "-h", "--", "--control"]);
+        assert_eq!(literal.files, ["--version", "-h", "--", "--control"]);
+        assert!(!literal.version && !literal.help && literal.control_port.is_none());
+        // the delimiter does not swallow the next argument
+        let none = parse(&["--"]);
+        assert!(none.files.is_empty() && none.options.is_empty());
+    }
+
+    #[test]
+    fn options_before_the_delimiter_still_work() {
+        let parsed = parse(&["--control", "0", "--new-window", "--two-paged", "--", "--x.pdf", "y.pdf"]);
+        assert_eq!(parsed.control_port.as_deref(), Some("0"));
+        assert!(parsed.new_window && parsed.two_paged);
+        assert_eq!(parsed.files, ["--x.pdf", "y.pdf"]);
+        assert!(parsed.options.is_empty());
+        let layout = parse(&["--layout", "single", "--", "z.pdf"]);
+        assert_eq!(layout.options, [("layout".into(), "single".into())]);
+        assert_eq!(layout.files, ["z.pdf"]);
+    }
+
+    #[test]
+    fn hand_off_receives_the_files_after_the_delimiter() {
+        let parsed = parse(&["--", "a.pdf", "--b.pdf", "-c.pdf"]);
+        assert!(parsed.may_hand_off());
+        assert_eq!(parsed.files, ["a.pdf", "--b.pdf", "-c.pdf"]);
     }
 
     #[test]

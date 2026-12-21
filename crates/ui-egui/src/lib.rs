@@ -15,6 +15,9 @@
 pub const UPDATE_APP: craft::update::app::App = craft::update::app::App {
     icon_png: Some(include_bytes!("../../../assets/app-icon/hicolor/128x128/apps/ai.storyteller.pdfcraft.png")),
     accent: Some([0xb7, 0x02, 0x28]),
+    // Releases come from the ThineCraft repository; the bundle build's package id is the ThineCraft one.
+    repo: "ThineCraft/PdfCraft",
+    bundle_id_override: if pdfcraft_engine::links::THINECRAFT_BUNDLE { Some("io.thinecraft.pdfcraft") } else { None },
     ..craft::update::suite::PDFCRAFT
 };
 

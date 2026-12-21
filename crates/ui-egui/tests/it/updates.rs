@@ -22,7 +22,7 @@ fn release(tag: &str) -> craft::update::Release {
     craft::update::Release {
         tag: tag.to_string(),
         version: craft::update::parse_version(tag),
-        html_url: format!("https://github.com/storytold/pdfcraft/releases/tag/{tag}"),
+        html_url: format!("https://github.com/ThineCraft/PdfCraft/releases/tag/{tag}"),
         ..Default::default()
     }
 }
@@ -150,11 +150,15 @@ fn check_at_start_saved(app: &PdfCraftApp) -> bool {
 #[test]
 fn the_preference_keeps_the_check_at_start_from_reaching_the_network() {
     let calls = Arc::new(AtomicUsize::new(0));
-    assert!(check_at_start_saved(&app_asking(counting_source(&calls))), "on by default");
+    assert_eq!(
+        check_at_start_saved(&app_asking(counting_source(&calls))),
+        !cfg!(feature = "thinecraft-bundle"),
+        "on by default, off in the ThineCraft bundle"
+    );
 
     // The same start with the preference left on does ask, so a count of none below means
     // the preference held the check back and not that it hadn't run yet.
-    let (mut h, calls) = started_with("{}");
+    let (mut h, calls) = started_with(r#"{"update_check_at_start": true}"#);
     run_until_asked(&mut h, &calls, std::time::Duration::from_secs(30));
     assert_eq!(calls.load(SeqCst), 1, "on, the app asks at start");
 
@@ -177,8 +181,8 @@ fn the_preference_keeps_the_check_at_start_from_reaching_the_network() {
 fn settings_from_the_old_opt_in_leave_the_check_at_start_on() {
     let mut app = app_asking(source(Ok(None)));
     app.apply_settings(&import_json(r#"{"check_updates_at_start": false}"#).0);
-    assert!(check_at_start_saved(&app), "a key of the removed option decides nothing");
-    assert_ne!(app.settings_snapshot().layout.update_check_at_start, Some(false));
+    assert_eq!(check_at_start_saved(&app), !cfg!(feature = "thinecraft-bundle"), "a key of the removed option decides nothing");
+    assert_eq!(app.settings_snapshot().layout.update_check_at_start, Some(!cfg!(feature = "thinecraft-bundle")));
 }
 
 /// An app with an unsaved change to a form in a new temporary folder, which Save writes without
@@ -262,4 +266,18 @@ fn saving_at_the_restart_question_writes_the_file_and_quits() {
     let name = doc.form.iter().find(|f| f.name == "name").and_then(|f| f.value.first().cloned());
     assert_eq!(name.as_deref(), Some("Changed"), "the change is in the file");
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+/// The bundle build leaves the check at start off and gives the person no control for it; the plain
+/// build keeps it on by default with its Preferences row.
+#[test]
+fn the_check_at_start_default_and_its_control_follow_the_build() {
+    let mut h = harness(Ok(None));
+    h.run_steps(2);
+    let bundled = cfg!(feature = "thinecraft-bundle");
+    assert_eq!(h.state().update_check_at_start, !bundled);
+    h.set_option("dialog", "preferences").unwrap();
+    h.run_steps(3);
+    let shown = h.query_by_label("Check for updates when PdfCraft starts").is_some();
+    assert_eq!(shown, !bundled, "the row is hidden in the bundle build");
 }

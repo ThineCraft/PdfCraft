@@ -36,3 +36,5 @@ winresource = "0.1"
 default = ["mcp"]
 # The opt-in MCP server (`pdfcraft-cli mcp`). Build with --no-default-features to leave it out.
 mcp = ["pdfcraft-automation/mcp"]
+# Same agent folder as the ThineCraft bundle build of the app.
+thinecraft-bundle = ["pdfcraft-engine/thinecraft-bundle"]

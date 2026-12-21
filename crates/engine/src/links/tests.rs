@@ -112,11 +112,27 @@ fn remote_document_paths_to_other_computers_and_devices_are_refused() {
 
 #[test]
 fn urls_follow_the_repository_scheme() {
-    assert_eq!(super::GITHUB, format!("https://github.com/storytold/{}", super::APP));
+    assert_eq!(super::GITHUB, "https://github.com/ThineCraft/PdfCraft");
     for l in super::LINKS {
         assert!(l.url.starts_with("https://"), "{}", l.url);
         assert!(crate::commands::command(l.command).is_some(), "{} is a registered command", l.command);
     }
+}
+
+#[test]
+fn the_bundle_moves_the_default_agent_folder_beside_the_other_thinecraft_apps() {
+    use std::path::PathBuf;
+    let upstream = PathBuf::from("Documents").join("ArtCraft").join("Agents").join("PdfCraft");
+    let bundled = PathBuf::from("Documents").join("ThineCraft").join("Agents").join("PdfCraft");
+    assert_eq!(super::rebrand_agent_folder(Some(upstream.clone()), true), Some(bundled));
+    assert_eq!(super::rebrand_agent_folder(Some(upstream.clone()), false), Some(upstream));
+    assert_eq!(super::rebrand_agent_folder(None, true), None);
+    // a folder that isn't the library's default shape is left alone
+    let other = PathBuf::from("Documents").join("Mine");
+    assert_eq!(super::rebrand_agent_folder(Some(other.clone()), true), Some(other));
+    // the build's own choice follows the feature
+    let own = super::agent_folder(Some(PathBuf::from("D").join("ArtCraft").join("Agents").join("PdfCraft"))).unwrap();
+    assert_eq!(own.components().any(|c| c.as_os_str() == "ThineCraft"), cfg!(feature = "thinecraft-bundle"));
 }
 
 #[test]

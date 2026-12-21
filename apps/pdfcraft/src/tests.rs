@@ -547,7 +547,10 @@ fn linux_display_gpus_reads_connected_connectors() -> std::io::Result<()> {
 fn the_desktop_entry_names_the_window_class() {
     let entry = include_str!("../../../packaging/linux/ai.storyteller.pdfcraft.desktop");
     let class = entry.lines().find_map(|line| line.strip_prefix("StartupWMClass="));
-    assert_eq!(class, Some(super::APP_ID));
+    // The ThineCraft bundle ships no Linux package; its window class is the ThineCraft id.
+    let want = if pdfcraft_engine::links::THINECRAFT_BUNDLE { "ai.storyteller.pdfcraft" } else { super::APP_ID };
+    assert_eq!(class, Some(want));
+    assert_eq!(super::APP_ID == "io.thinecraft.pdfcraft", pdfcraft_engine::links::THINECRAFT_BUNDLE);
 }
 
 /// Both flatpak manifests build with the craft-i18n commit `craft-i18n.rev` pins: CI and
