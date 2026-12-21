@@ -100,7 +100,9 @@ impl PdfCraftApp {
                 };
             }
             ("update_check_at_start", _) => {
-                self.update_check_at_start = value.parse::<bool>().map_err(|_| "update_check_at_start must be true or false")?;
+                let on = value.parse::<bool>().map_err(|_| "update_check_at_start must be true or false")?;
+                // The ThineCraft bundle updates with its installer, so the check stays off there.
+                self.update_check_at_start = on && !pdfcraft_engine::links::THINECRAFT_BUNDLE;
             }
             ("scroll_speed", _) => {
                 self.scroll_speed = scroll_speed::ScrollSpeed::parse(value).ok_or("scroll_speed must be slow, normal, or fast")?;

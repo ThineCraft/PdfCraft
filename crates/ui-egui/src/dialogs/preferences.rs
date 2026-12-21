@@ -911,7 +911,7 @@ impl PreferencesDraft for Prefs<'_> {
         self.app.reopen_last_session = d.reopen_last_session;
         self.app.restore_last_view = d.restore_last_view;
         self.app.reload_changed_files = d.reload_changed_files;
-        self.app.update_check_at_start = d.update_check_at_start;
+        self.app.update_check_at_start = d.update_check_at_start && !pdfcraft_engine::links::THINECRAFT_BUNDLE;
         self.app.show_secured_notice = d.show_secured_notice;
         self.app.recent_limit = d.recent_limit;
         self.app.recent.truncate(d.recent_limit);

@@ -1,16 +1,21 @@
 //! Help ▸ Check for updates (issue #28), with stand-in release sources (no network): the source is
 //! the `CheckSource` given in the services the app is built with.
 
+#[cfg(not(feature = "thinecraft-bundle"))]
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
 use craft::host::Host;
+#[cfg(not(feature = "thinecraft-bundle"))]
 use craft::ui::dialog::StackDialog;
-use craft::update::stack_dialogs::{CheckChoice, UpdateCheckDialog, UpdatePromptDialog};
+#[cfg(not(feature = "thinecraft-bundle"))]
+use craft::update::stack_dialogs::CheckChoice;
+use craft::update::stack_dialogs::{UpdateCheckDialog, UpdatePromptDialog};
 use craft::update::updater::CheckSource;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
+#[cfg(not(feature = "thinecraft-bundle"))]
 use pdfcraft_engine::{Edit, FieldValue};
 use pdfcraft_ui_egui::PdfCraftApp;
 use pdfcraft_ui_egui::settings::import_json;
@@ -79,6 +84,8 @@ fn update_dialog_open(h: &Harness<'static, PdfCraftApp>) -> bool {
     h.state().dialogs.is_open::<UpdateCheckDialog>() || h.state().dialogs.is_open::<UpdatePromptDialog>()
 }
 
+// The ThineCraft bundle never checks for updates itself (see the_bundle_never_checks_for_updates_itself).
+#[cfg(not(feature = "thinecraft-bundle"))]
 #[test]
 fn a_newer_release_is_offered_for_download() {
     #[cfg(target_os = "linux")]
@@ -147,6 +154,8 @@ fn check_at_start_saved(app: &PdfCraftApp) -> bool {
     app.settings_snapshot().layout.update_check_at_start.unwrap_or(true)
 }
 
+// The ThineCraft bundle never checks for updates itself (see the_bundle_never_checks_for_updates_itself).
+#[cfg(not(feature = "thinecraft-bundle"))]
 #[test]
 fn the_preference_keeps_the_check_at_start_from_reaching_the_network() {
     let calls = Arc::new(AtomicUsize::new(0));
@@ -188,6 +197,7 @@ fn settings_from_the_old_opt_in_leave_the_check_at_start_on() {
 /// An app with an unsaved change to a form in a new temporary folder, which Save writes without
 /// asking where; its update has installed and the check dialog says so. Returns the document's
 /// path too.
+#[cfg(not(feature = "thinecraft-bundle"))]
 fn app_with_unsaved_file(test: &str) -> (Harness<'static, PdfCraftApp>, PathBuf) {
     let dir = std::env::temp_dir().join(format!("pdfcraft-ui-updates-{test}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -214,6 +224,7 @@ fn app_with_unsaved_file(test: &str) -> (Harness<'static, PdfCraftApp>, PathBuf)
 }
 
 /// Answers the open check dialog with Restart to Update, as its button does.
+#[cfg(not(feature = "thinecraft-bundle"))]
 fn restart_to_update(h: &mut Harness<'static, PdfCraftApp>) {
     let dialog = h.state_mut().dialogs.get_mut::<UpdateCheckDialog>().expect("the check dialog is open");
     dialog.set_choice(CheckChoice::RestartToUpdate);
@@ -225,17 +236,21 @@ fn restart_to_update(h: &mut Harness<'static, PdfCraftApp>) {
 
 /// Presses the button `label` of the question on screen: the last match, since the question draws
 /// over the toolbar's own buttons.
+#[cfg(not(feature = "thinecraft-bundle"))]
 fn press_in_the_question(h: &mut Harness<'static, PdfCraftApp>, label: &str) {
     h.query_all_by_label(label).last().unwrap_or_else(|| panic!("the question has a {label} button")).click();
     h.run_steps(3);
 }
 
+#[cfg(not(feature = "thinecraft-bundle"))]
 fn close_requested(h: &Harness<'static, PdfCraftApp>) -> bool {
     h.output().viewport_output.values().any(|v| v.commands.iter().any(|c| matches!(c, egui::ViewportCommand::Close)))
 }
 
 /// A ready update whose Restart to Update meets unsaved work asks about it first, and Cancel keeps
 /// the app open with its document still unsaved.
+// The ThineCraft bundle never checks for updates itself (see the_bundle_never_checks_for_updates_itself).
+#[cfg(not(feature = "thinecraft-bundle"))]
 #[test]
 fn restart_to_update_with_unsaved_changes_asks_first_and_cancel_keeps_the_app() {
     let (mut h, path) = app_with_unsaved_file("cancel");
@@ -250,6 +265,8 @@ fn restart_to_update_with_unsaved_changes_asks_first_and_cancel_keeps_the_app() 
 }
 
 /// Saving at the question writes the edited file, and the app then quits.
+// The ThineCraft bundle never checks for updates itself (see the_bundle_never_checks_for_updates_itself).
+#[cfg(not(feature = "thinecraft-bundle"))]
 #[test]
 fn saving_at_the_restart_question_writes_the_file_and_quits() {
     let (mut h, path) = app_with_unsaved_file("save");
@@ -280,4 +297,40 @@ fn the_check_at_start_default_and_its_control_follow_the_build() {
     h.run_steps(3);
     let shown = h.query_by_label("Check for updates when PdfCraft starts").is_some();
     assert_eq!(shown, !bundled, "the row is hidden in the bundle build");
+}
+
+/// The ThineCraft bundle updates only through its installer: nothing in the app can ask a releases
+/// API, whatever a saved setting, a control request or the command says.
+#[cfg(feature = "thinecraft-bundle")]
+#[test]
+fn the_bundle_never_checks_for_updates_itself() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    // Help ▸ Check for updates: a notice, no request, no dialog.
+    let source = counting_source(&calls);
+    let mut h = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_eframe(move |cc| {
+        crate::support::install_runtime(&cc.egui_ctx);
+        app_asking(source)
+    });
+    h.run_steps(2);
+    h.execute("help.check_updates");
+    settle(&mut h);
+    assert_eq!(calls.load(SeqCst), 0, "no request to a releases API");
+    assert!(!update_dialog_open(&h));
+
+    // a saved opt-in, a control request and the setter all leave the start check off
+    let mut app = app_asking(source_none());
+    app.apply_settings(&import_json(r#"{"update_check_at_start": true}"#).0);
+    assert!(!check_at_start_saved(&app), "a saved opt-in does not turn it on");
+    app.set_option(&egui::Context::default(), "update_check_at_start", "true").unwrap();
+    assert!(!check_at_start_saved(&app), "the control setter does not turn it on");
+
+    // and a start with the opt-in saved asks nothing
+    let (mut h, calls) = started_with(r#"{"update_check_at_start": true}"#);
+    run_until_asked(&mut h, &calls, std::time::Duration::from_millis(500));
+    assert_eq!(calls.load(SeqCst), 0, "nothing is asked at start");
+}
+
+#[cfg(feature = "thinecraft-bundle")]
+fn source_none() -> CheckSource {
+    source(Ok(None))
 }

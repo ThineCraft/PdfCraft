@@ -383,6 +383,11 @@ impl PdfCraftApp {
         sign.extend(list(SIGN, &mut used));
         let window = list(WINDOW, &mut used);
         let mut help = list(HELP, &mut used);
+        if pdfcraft_engine::links::THINECRAFT_BUNDLE {
+            // The ThineCraft bundle updates through its installer: no Check for updates item.
+            help.retain(|n| !matches!(n, Node::Item(it) if it.command.id == "help.check_updates"));
+            help.dedup_by(|a, b| matches!(a, Node::Separator) && matches!(b, Node::Separator));
+        }
         let mut view = vec![
             Node::submenu(tl!("Zoom"), list(ZOOM, &mut used)),
             Node::submenu(tl!("Rotate view"), list(&[ROTATE_CW, ROTATE_CCW], &mut used)),
@@ -626,6 +631,9 @@ mod tests {
             if spec.id == "file.open_recent" {
                 continue; // A submenu of the recent files.
             }
+            if spec.id == "help.check_updates" && pdfcraft_engine::links::THINECRAFT_BUNDLE {
+                continue; // The bundle updates through its installer.
+            }
             let it = item(&bar, &CommandRef::new(spec.id));
             let shortcut = spec.shortcut_for(crate::commands::mac_shortcuts(&ctx)).or((spec.id == "edit.copy").then_some(crate::commands::COPY));
             assert_eq!(it.shortcut, shortcut.and_then(chord), "{} has its registry shortcut", spec.id);
@@ -638,6 +646,18 @@ mod tests {
                 "{id} runs something"
             );
         }
+    }
+
+    #[test]
+    fn help_lists_check_for_updates_except_in_the_thinecraft_bundle() {
+        let (app, ctx) = app(&[]);
+        let bar = linux(&app, &ctx);
+        let listed = bar.find(&CommandRef::new("help.check_updates")).is_some();
+        assert_eq!(listed, !pdfcraft_engine::links::THINECRAFT_BUNDLE);
+        let help = bar.menu(MenuRole::Help).expect("a Help menu");
+        // no separator is left doubled or dangling where the item was
+        let seps: Vec<bool> = help.children.iter().map(|n| matches!(n, Node::Separator)).collect();
+        assert!(seps.windows(2).all(|w| !(w[0] && w[1])) && seps.first() != Some(&true) && seps.last() != Some(&true));
     }
 
     #[test]

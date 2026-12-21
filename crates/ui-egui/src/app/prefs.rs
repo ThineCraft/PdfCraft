@@ -354,7 +354,8 @@ impl PdfCraftApp {
             self.reload_changed_files = on;
         }
         if let Some(on) = s.update_check_at_start {
-            self.update_check_at_start = on;
+            // The ThineCraft bundle updates with its installer: a saved opt-in does not turn the check on.
+            self.update_check_at_start = on && !pdfcraft_engine::links::THINECRAFT_BUNDLE;
         }
         if let Some(on) = s.show_secured_notice {
             self.show_secured_notice = on;
