@@ -75,7 +75,7 @@ pub mod web {
     };
     use pdfcraft_engine::{DocId, Edit, Session};
     use pdfcraft_live::editor::HeldKind;
-    use pdfcraft_live::seat::{PdfSeatAdapter, submit_edit, submit_recalculation, submit_undo};
+    use pdfcraft_live::seat::{PdfSeatAdapter, submit_edit, submit_recalculation, submit_undo, submit_upkeep};
     use pdfcraft_ui_egui::PdfCraftApp;
     use pdfcraft_ui_egui::live::{HeldMark, HeldWhat, LiveLink, LiveRefusal, OtherPlace};
     use serde_json::{Map, Value as Json};
@@ -176,7 +176,8 @@ pub mod web {
         /// apply frames.
         pub fn during<T>(&self, app: &mut PdfCraftApp, call: impl FnOnce(&mut PdfCraftApp) -> T) -> T {
             let now = now_ms();
-            self.recalculate(now);
+            self.send_due(now, submit_recalculation);
+            self.send_due(now, submit_upkeep);
             let mut shown = std::mem::take(&mut app.session);
             let (before, result) = self.shared.core.during(&mut shown, now, |session| {
                 std::mem::swap(session, &mut app.session);
@@ -193,10 +194,11 @@ pub mod web {
             result
         }
 
-        /// Sends what the form calculated, when the seat asked this person to.
-        fn recalculate(&self, now: u64) {
+        /// Sends what is due without a screen action: what the form calculated, when the seat
+        /// asked this person to, and the release of holds after a quiet while.
+        fn send_due(&self, now: u64, due: fn(&mut Seat, u64) -> Result<Option<Vec<LiveEditorMsg>>, Refused>) {
             let Ok(mut seat) = self.seat().try_borrow_mut() else { return };
-            match submit_recalculation(&mut seat, now) {
+            match due(&mut seat, now) {
                 Ok(Some(out)) => {
                     drop(seat);
                     self.post_all(&out);
@@ -229,6 +231,9 @@ pub mod web {
                 LivePageMsg::Start { document, .. } => {
                     if let Ok(mut seat) = self.seat().try_borrow_mut() {
                         seat.adapter_mut().set_document(document);
+                        // Actions are numbered from the wall clock, so those made before a
+                        // reload and never sent stay apart from those made after it.
+                        seat.adapter_mut().set_action_floor(js_sys::Date::now().max(0.0) as u64);
                     }
                 }
                 LivePageMsg::Base(_) => self.shared.bases.set(self.shared.bases.get() + 1),
@@ -307,12 +312,12 @@ pub mod web {
         }
 
         fn holds(&self) -> Vec<HeldMark> {
+            // The seat's cache: while the screen runs, the room's session is lent to it.
             let Ok(seat) = self.0.seat().try_borrow() else { return Vec::new() };
-            let Some(editor) = seat.editor() else { return Vec::new() };
             let people = seat.people();
-            editor
-                .held_places()
-                .into_iter()
+            seat.adapter()
+                .held()
+                .iter()
                 .map(|place| {
                     let person = people.iter().find(|p| p.participant == place.participant);
                     HeldMark {

@@ -21,6 +21,9 @@ use crate::{EditError, Label};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Stamp(pub i64);
 
+/// Why a live document refuses an edit made straight on the session: only the room changes it.
+pub const LIVE_ONLY: &str = "not available while editing together";
+
 /// Where a live edit takes its date and the names of the annotations it makes.
 pub trait StampSource: Send {
     /// The date an edit made now is stamped with (`/M`, `/CreationDate`, `/ModDate`).
@@ -93,6 +96,8 @@ impl RefreshScope {
 pub(crate) struct LiveDoc {
     pub(crate) stamps: Option<SharedStamps>,
     pub(crate) undo_off: bool,
+    /// Only the room changes it ([crate::Session::set_live_only]).
+    pub(crate) only: bool,
 }
 
 /// A stamp source shared by the session and the edits it runs (an XFA click runs on a worker).

@@ -3,12 +3,14 @@
 use std::sync::{Arc, Mutex};
 
 use collab_core::ids::Seq;
-use collab_live::client::{Effect, Event, LiveEditor, Stamp, Step};
+use collab_live::client::{Effect, EntryView, Event, LiveEditor, Stamp, Step};
 use live_seat::{Agreed, CrashNotes, LiveEditorMsg, LivePageMsg, LiveSeat, PageBase, SeatAdapter};
 use pdfcraft_live::apply::Refusal;
 use pdfcraft_live::checkpoint::{fingerprint, write_checkpoint};
-use pdfcraft_live::seat::{MAX_PRESENCE_BYTES, PdfSeatAdapter, submit_edit};
-use protocol::live::LivePerson;
+use pdfcraft_live::editor::{HeldKind, LiveNotice, PdfLiveEditor};
+use pdfcraft_live::entry::{Entry, Target, parse};
+use pdfcraft_live::seat::{MAX_PRESENCE_BYTES, PdfSeatAdapter, Upkeep, notice_json, submit_edit};
+use protocol::live::{LivePerson, ParticipantNo};
 use serde_json::{Value as Json, json};
 
 use crate::support::note;
@@ -81,15 +83,31 @@ fn refused_step(reason: &Refusal) -> Step {
     Step { send: Vec::new(), events: vec![Event::Applied { seq: Seq(1), own: true, effect: Effect::NoEffect { reason: reason.reason() } }] }
 }
 
+/// The page's people: Ben is 2 and Dee is 4.
+fn named_people() -> Step {
+    Step { send: Vec::new(), events: vec![Event::People(vec![named(2, "Ben"), named(3, "Cy"), named(4, "Dee")])] }
+}
+
+fn named(participant: u32, name: &str) -> LivePerson {
+    let nil = "00000000-0000-0000-0000-000000000000";
+    serde_json::from_value(json!({"participant":participant,"client":nil,"user":nil,"name":name,"can_edit":true,"connected":true})).unwrap()
+}
+
+/// Notices carry what ShareCraft's page accepts (web/live-host.js cleanNotice): names, not
+/// participant numbers, and the not-applied reasons the page words for PDFs.
 #[test]
 fn own_refusals_become_notices_with_their_kind() {
     let mut seat = live_seat(3);
+    let (adapter, editor) = seat.adapter_and_editor().unwrap();
+    adapter.after(editor, &named_people(), &mut Vec::new());
     let cases = [
-        (Refusal::Held { by: 2, kept_text: Some("typed".into()) }, json!({"kind":"held","by":2,"kept_text":"typed"})),
-        (Refusal::Waiting { by: vec![2, 4] }, json!({"kind":"waiting","by":[2,4]})),
+        (Refusal::Held { by: 2, kept_text: Some("typed".into()) }, json!({"kind":"held","name":"Ben","kept_text":"typed"})),
+        (Refusal::Held { by: 9, kept_text: None }, json!({"kind":"held","name":"Someone","kept_text":null})),
+        (Refusal::Waiting { by: vec![2, 4] }, json!({"kind":"waiting","names":["Ben","Dee"]})),
         (Refusal::PageDeleted { kept_text: None }, json!({"kind":"page_deleted","kept_text":null})),
-        (Refusal::Stale { kept_text: None }, json!({"kind":"race_lost","kept_text":null})),
-        (Refusal::Gone { kept_text: None }, json!({"kind":"gone","kept_text":null})),
+        (Refusal::Stale { kept_text: Some("mine".into()) }, json!({"kind":"not_applied","seq":1,"reason":"changed_first","kept_text":"mine"})),
+        (Refusal::Gone { kept_text: None }, json!({"kind":"not_applied","seq":1,"reason":"deleted_first","kept_text":null})),
+        (Refusal::Invalid, json!({"kind":"not_applied","seq":1,"reason":"failed","kept_text":null})),
     ];
     for (refusal, expected) in cases {
         let mut notices = Vec::new();
@@ -142,4 +160,56 @@ fn the_lowest_connected_editor_is_asked_to_recalculate() {
         adapter.after(editor, &step, &mut Vec::new());
         assert_eq!(seat.adapter_mut().take_recalculate(), expected, "participant {me}");
     }
+}
+
+#[test]
+fn a_lost_race_names_the_winner() {
+    let notice = LiveNotice::RaceLost { winner: 2, rank: 2, kept_text: Some("mine".into()) };
+    let name_of = |p: u32| if p == 2 { "Ben".to_owned() } else { "Someone".to_owned() };
+    assert_eq!(notice_json(&notice, &name_of), json!({"kind":"race_lost","name":"Ben","rank":2,"kept_text":"mine"}));
+}
+
+/// `editor` applies `payload` from `participant` as log entry `seq`.
+fn applied(editor: &mut PdfLiveEditor, participant: u32, own: bool, seq: u64, payload: &str) {
+    let view = EntryView {
+        seq: Some(Seq(seq)),
+        participant: ParticipantNo(participant),
+        own,
+        stamp: Some(Stamp { at_ms: 1_800_000_000_000 + seq as i64, seed: 1 }),
+        payload,
+        rank: Some(participant),
+        seen: Seq(seq - 1),
+    };
+    assert_eq!(editor.apply(&view).unwrap().effect, Effect::Applied);
+}
+
+/// D514: a hold ends 10 seconds after this person's last change, with a release entry.
+#[test]
+fn holds_are_released_after_ten_quiet_seconds() {
+    let mut seat = live_seat(3);
+    let (adapter, editor) = seat.adapter_and_editor().unwrap();
+    let payload = editor.prepare(note(0, "Hello")).unwrap().payload;
+    applied(editor, 3, true, 1, &payload);
+    adapter.changed_at(1_000);
+    assert!(adapter.upkeep(editor, 5_000).is_none(), "still editing");
+    let Some(Upkeep::Release(release)) = adapter.upkeep(editor, 11_000) else { panic!("released after 10 quiet seconds") };
+    assert!(matches!(parse(&release).unwrap(), Entry::Release { targets } if matches!(targets.as_slice(), [Target::Comment(_)])));
+    assert!(adapter.upkeep(editor, 30_000).is_none(), "released once");
+}
+
+/// The screen reads what others hold from the adapter, which the seat updates while it has the
+/// room's session (review I3: during a frame the session is lent to the screen).
+#[test]
+fn others_holds_are_kept_for_the_screen() {
+    let mut seat = live_seat(3);
+    let mut ben = PdfLiveEditor::open(pdfcraft_engine::Session::new(), "document.pdf", Arc::new(blank()), "doc-1").unwrap();
+    ben.set_participant(ParticipantNo(2));
+    let payload = ben.prepare(note(0, "Ben's")).unwrap().payload;
+    let (adapter, editor) = seat.adapter_and_editor().unwrap();
+    applied(editor, 2, false, 1, &payload);
+    let step = Step { send: Vec::new(), events: vec![Event::Applied { seq: Seq(1), own: false, effect: Effect::Applied }] };
+    adapter.after(editor, &step, &mut Vec::new());
+    let held = seat.adapter().held();
+    assert_eq!(held.len(), 1, "Ben's comment is held");
+    assert_eq!((held[0].participant, held[0].kind, held[0].page), (2, HeldKind::Comment, 0));
 }

@@ -175,6 +175,7 @@ impl Session {
 
     /// [`Session::apply`], giving back what an [`Edit::PrepareText`] did (`None` for other edits).
     fn apply_reporting(&mut self, id: DocId, edit: Edit) -> Result<Option<pdfcraft_edit::text::forms::Preparation>, EditError> {
+        self.live_refuses(id)?;
         let Some(mut begun) = self.begin_edit(id, edit)? else { return Ok(None) };
         // `next` is a copy: if the edit fails or crashes, the document is unchanged.
         let checked = run_checked_edit(&mut begun.next, &begun.edit, &mut begun.cx);
@@ -502,6 +503,7 @@ impl Session {
 
     /// Undo the last edit of document `id`, keeping it for [`Session::redo`]. Returns its label.
     pub fn undo(&mut self, id: DocId) -> Result<Label, EditError> {
+        self.live_refuses(id)?;
         let doc = self.doc_mut(id)?;
         let editor = doc.editor.as_mut().ok_or(EditError::NothingToUndo)?;
         let (label, prev, keys, scope) = editor.undo.pop().ok_or(EditError::NothingToUndo)?;
@@ -539,6 +541,7 @@ impl Session {
 
     /// Redo the last edit of document `id` that [`Session::undo`] took back. Returns its label.
     pub fn redo(&mut self, id: DocId) -> Result<Label, EditError> {
+        self.live_refuses(id)?;
         let doc = self.doc_mut(id)?;
         let editor = doc.editor.as_mut().ok_or(EditError::NothingToRedo)?;
         let (label, next, keys, scope) = editor.redo.pop().ok_or(EditError::NothingToRedo)?;

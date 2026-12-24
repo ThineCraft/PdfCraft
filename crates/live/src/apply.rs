@@ -34,7 +34,7 @@ impl Versions {
 
 /// Why a change did nothing, the same on every editor. Written as the outcome's reason (JSON),
 /// which the editor's seat turns into a notice for the person who made the change.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "why", rename_all = "snake_case")]
 pub enum Refusal {
     /// It is not a `pdfcraft/1` change this editor understands.
@@ -53,6 +53,23 @@ pub enum Refusal {
     Invalid,
     /// Stream data it names is not here yet: the editor stops and loads again (D520).
     MissingMedia,
+}
+
+/// The text a person typed stays out of debug output: its length only.
+impl std::fmt::Debug for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let kept = |kept: &Option<String>| kept.as_ref().map(String::len);
+        match self {
+            Refusal::Malformed => f.write_str("Malformed"),
+            Refusal::Gone { kept_text } => f.debug_struct("Gone").field("kept_len", &kept(kept_text)).finish(),
+            Refusal::Stale { kept_text } => f.debug_struct("Stale").field("kept_len", &kept(kept_text)).finish(),
+            Refusal::Held { by, kept_text } => f.debug_struct("Held").field("by", by).field("kept_len", &kept(kept_text)).finish(),
+            Refusal::Waiting { by } => f.debug_struct("Waiting").field("by", by).finish(),
+            Refusal::PageDeleted { kept_text } => f.debug_struct("PageDeleted").field("kept_len", &kept(kept_text)).finish(),
+            Refusal::Invalid => f.write_str("Invalid"),
+            Refusal::MissingMedia => f.write_str("MissingMedia"),
+        }
+    }
 }
 
 impl Refusal {

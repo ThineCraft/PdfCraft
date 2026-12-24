@@ -108,6 +108,10 @@ pub struct Change {
     pub add: Vec<AddObject>,
     pub remove: Vec<RemoveObject>,
     pub lists: Vec<ListChange>,
+    /// What the form calculated from this change (D516): applied with it, under no hold and
+    /// whatever version it left, so the last one in the log wins.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub derived: Vec<SetObject>,
 }
 
 /// An entry of the log.

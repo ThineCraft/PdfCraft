@@ -113,6 +113,7 @@ fn entry_over_256_kib_refused_at_send() {
         add: Vec::new(),
         remove: Vec::new(),
         lists: Vec::new(),
+        derived: Vec::new(),
     };
     assert!(matches!(write(&Entry::Step(change)), Err(EntryError::TooLarge(_))));
     assert!(matches!(parse(&"x".repeat(MAX_ENTRY_BYTES + 1)), Err(EntryError::TooLarge(_))));
@@ -340,4 +341,17 @@ fn every_shared_command_stays_in_its_target() {
     run(&mut a, Edit::SetFieldValue { name: "Name".into(), value: FieldValue::Text("Ann".into()) });
     run(&mut a, Edit::AddText { page: 0, text: AddedText { rect: [72.0, 72.0, 300.0, 100.0], text: "Added".into(), ..AddedText::default() } });
     run(&mut a, Edit::DeleteAnnotation { page: 1, index });
+}
+
+/// Debug output never shows what people typed or a payload (the owner's privacy rule; review M4):
+/// lengths only.
+#[test]
+fn debug_output_hides_typed_text() {
+    let mut ann = editor(&blank(1), 1);
+    let prepared = ann.prepare(note(0, "pelican words")).unwrap();
+    let entry = parse(&prepared.payload).unwrap();
+    let refusal = pdfcraft_live::apply::Refusal::Held { by: 2, kept_text: Some("pelican words".into()) };
+    for shown in [format!("{prepared:?}"), format!("{entry:?}"), format!("{refusal:?}")] {
+        assert!(!shown.contains("pelican"), "typed text in debug output ({} bytes)", shown.len());
+    }
 }

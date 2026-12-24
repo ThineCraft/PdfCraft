@@ -6,9 +6,22 @@ use pdfcraft_cos::{ObjRef, Object};
 
 use super::editing::{discard_edit_callbacks, run_checked_edit, take_xfa_output};
 use super::{DocId, Edit, EditError, Session, guard};
-use crate::live_hooks::{ChangedObjects, RefreshScope, StampSource};
+use crate::live_hooks::{ChangedObjects, LIVE_ONLY, RefreshScope, StampSource};
 
 impl Session {
+    /// Let only the live room change document `id` (`on`): edits, undo, scripts and signing made
+    /// straight on the session are refused with [`LIVE_ONLY`], while the room's own paths
+    /// ([`Session::run_for_live`], [`Session::apply_objects`]) go on. Without this, a screen path
+    /// that commits directly would change one person's copy and nobody else's.
+    pub fn set_live_only(&mut self, id: DocId, on: bool) {
+        self.live.entry(id).or_default().only = on;
+    }
+
+    /// `Err` when document `id` takes changes only from its live room.
+    pub(crate) fn live_refuses(&self, id: DocId) -> Result<(), EditError> {
+        if self.live.get(&id).is_some_and(|l| l.only) { Err(EditError::ReadOnly(LIVE_ONLY.to_owned())) } else { Ok(()) }
+    }
+
     /// Take the dates and annotation names of document `id`'s edits from `source` (a live
     /// room's log) instead of this machine's clock and generator.
     pub fn set_stamp_source(&mut self, id: DocId, source: Box<dyn StampSource>) {

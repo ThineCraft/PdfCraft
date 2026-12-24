@@ -8,7 +8,7 @@ use collab_live::client::{Effect, EntryView, LiveEditor, Stamp as RoomStamp};
 use pdfcraft_cos::Document;
 use pdfcraft_engine::{Edit, NewAnnotation, OverlayLook, Session, Shape, SignOptions, SignatureStatus, Style};
 use pdfcraft_live::checkpoint::{CheckpointOut, MAX_SESSION_DATA, fingerprint, write_checkpoint};
-use pdfcraft_live::editor::PdfLiveEditor;
+use pdfcraft_live::editor::{PdfLiveEditor, Undo};
 use pdfcraft_sign::{Certificate, DigitalId, Name, PrivateKey, Time};
 use protocol::live::ParticipantNo;
 
@@ -228,6 +228,42 @@ fn redaction_checkpoint_removes_text() {
     assert!(late_next.bytes == ann_next.bytes, "the late editor's next checkpoint is the same file");
     assert_eq!(late_next.session_data, ann_next.session_data);
     assert!(!all_text(&late_next.bytes).windows(7).any(|w| w == b"pelican"));
+}
+
+/// A rewrite keeps what nobody refers to (an Undo may bring it back), and the identities of a
+/// newcomer who joins from it follow those objects too (review I7).
+#[test]
+fn a_newcomer_from_a_rewrite_can_take_back_an_unlinked_comment() {
+    let base = Session::new().with_clock(|| CLOCK).create_from_text("Minutes", "The secret word is pelican. Nothing else.").unwrap();
+    let mut ann = editor(&base, 1);
+    let mut log = Log::default();
+    // A redaction makes every later checkpoint a rewrite.
+    let shape = Shape::Redact { quads: vec![[0.0, 792.0, 612.0, 792.0, 0.0, 0.0, 612.0, 0.0]], overlay: String::new(), look: OverlayLook::default() };
+    let style = Style::default_for(&shape);
+    let mark = Edit::AddAnnotation(NewAnnotation { page: 0, style, shape, contents: String::new(), author: "Ann".into() });
+    log.0.push((1, ann.prepare(mark).unwrap().payload));
+    log.apply_from(0, &mut ann, 1);
+    log.0.push((1, ann.prepare(Edit::ApplyRedactions { pages: None }).unwrap().payload));
+    log.apply_from(1, &mut ann, 1);
+    log.0.push((1, ann.prepare(note(0, "Keep me")).unwrap().payload));
+    log.apply_from(2, &mut ann, 1);
+    let Undo::Ready { prepared, .. } = ann.undo().unwrap() else { panic!("the note can be undone") };
+    log.0.push((1, prepared.payload));
+    log.apply_from(3, &mut ann, 1);
+    assert!(notes(&ann).is_empty());
+    let checkpoint = checkpoint(&ann, &log, false);
+    let mut late =
+        PdfLiveEditor::open_checkpoint(Session::new().with_clock(|| CLOCK), "room.pdf", Arc::new(checkpoint.bytes), &checkpoint.session_data, "doc")
+            .unwrap();
+    late.set_participant(ParticipantNo(2));
+    let Undo::Ready { prepared, .. } = ann.redo().unwrap() else { panic!("the note can be redone") };
+    let at = log.0.len();
+    log.0.push((1, prepared.payload));
+    log.apply_from(at, &mut ann, 1);
+    log.apply_from(at, &mut late, 2);
+    assert_eq!(notes(&ann), [(0, Some("Keep me".to_string()))]);
+    assert_eq!(notes(&late), notes(&ann), "the newcomer applies the Redo too");
+    assert_eq!(fingerprint(&late.snapshot()), fingerprint(&ann.snapshot()));
 }
 
 #[test]

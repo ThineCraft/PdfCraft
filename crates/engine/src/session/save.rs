@@ -416,6 +416,7 @@ impl Session {
     /// Record that the signed file `bytes` was saved (to `path`): like [`Session::mark_saved`],
     /// and the edit history before signing is dropped (signing can't be undone).
     pub fn mark_signed(&mut self, id: DocId, bytes: Arc<Vec<u8>>, path: Option<String>) -> Result<(), EditError> {
+        self.live_refuses(id)?;
         self.mark_saved(id, bytes, path)?;
         let doc = self.doc_mut(id)?;
         if let Some(e) = doc.editor.as_mut() {

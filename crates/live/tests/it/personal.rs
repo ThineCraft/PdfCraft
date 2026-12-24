@@ -8,7 +8,7 @@ use pdfcraft_engine::{Edit, FieldValue, Session};
 use pdfcraft_live::calc::{Person, should_recalculate};
 use pdfcraft_live::checkpoint::{CheckpointError, write_checkpoint};
 use pdfcraft_live::editor::{PdfLiveEditor, PrepareError, Undo};
-use pdfcraft_live::entry::{Change, Entry, Target, write};
+use pdfcraft_live::entry::{Change, Entry, Target, parse, write};
 use pdfcraft_live::undo::MAX_ACTIONS;
 use protocol::live::ParticipantNo;
 
@@ -110,6 +110,65 @@ fn undo_restores_own_change() {
     for p in 1..=2 {
         assert_eq!(notes(room.person(p)), [(0, Some("First words".to_string()))], "editor {p}");
     }
+}
+
+/// Undo of an addition takes the comment out of the page; Redo puts it back (review I4).
+#[test]
+fn redo_brings_back_an_undone_addition() {
+    let mut room = Room::new(&blank(1), 2);
+    room.edit(1, note(0, "Mine"));
+    let (undo, _, _) = ready(room.person(1).undo().unwrap());
+    room.send(1, undo);
+    for p in 1..=2 {
+        assert!(notes(room.person(p)).is_empty(), "undone on editor {p}");
+    }
+    let (redo, restored, left) = ready(room.person(1).redo().unwrap());
+    assert_eq!(left, 0, "nothing is left out ({restored} restored)");
+    room.send(1, redo);
+    for p in 1..=2 {
+        assert_eq!(notes(room.person(p)), [(0, Some("Mine".to_string()))], "redone on editor {p}");
+    }
+}
+
+/// New comments take their dates from the room's log, not the clock's start (review I2): the
+/// web host never calls `set_now`.
+#[test]
+fn new_comments_take_the_room_time() {
+    let base = blank(1);
+    let mut room = Room::new(&base, 2);
+    let mut ann = PdfLiveEditor::open(Session::new().with_clock(|| CLOCK), "room.pdf", base.clone(), "doc").unwrap();
+    ann.set_participant(ParticipantNo(1));
+    room.people[0] = ann;
+    room.edit(2, note(0, "Ben's")); // in the log at 1_800_000_000_000 ms: January 2027
+    let payload = room.person(1).prepare(note(0, "Ann's")).unwrap().payload;
+    assert!(payload.contains("D:2027"), "the date of the room's latest entry");
+    assert!(!payload.contains("D:1970"), "never the clock's start");
+}
+
+/// A person's actions never repeat their numbers, even after their editor loads again (review
+/// I5): a version is (participant, action).
+#[test]
+fn actions_never_repeat_after_a_reload() {
+    let base = blank(1);
+    let mut room = Room::new(&base, 1);
+    room.edit(1, note(0, "Before"));
+    let before = match parse(&room.log[0].1).unwrap() {
+        Entry::Objects(change) => change.action,
+        other => panic!("{other:?}"),
+    };
+    // The editor loads again and replays the log.
+    room.people[0] = editor(&base, 1);
+    room.applied[0] = 0;
+    room.settle();
+    let payload = room.person(1).prepare(note(0, "After")).unwrap().payload;
+    let Entry::Objects(change) = parse(&payload).unwrap() else { panic!("an objects entry") };
+    assert!(change.action > before, "{} after {before}", change.action);
+    // And a floor from the page's clock keeps unsent ones apart too.
+    room.people[0] = editor(&base, 1);
+    room.person(1).set_action_floor(1_000_000);
+    let payload = room.person(1).prepare(note(0, "Later")).unwrap().payload;
+    let Entry::Objects(change) = parse(&payload).unwrap() else { panic!("an objects entry") };
+    assert!(change.action >= 1_000_000);
 }
 
 #[test]
@@ -242,6 +301,21 @@ fn calculated_total_catches_up() {
         assert_eq!(value(room.person(p), "total"), ["5"], "editor {p}");
     }
     assert!(room.person(1).recalculate().unwrap().is_none(), "nothing more to derive");
+}
+
+/// D516: the sender's entry carries what the form calculated from it, so someone filling a
+/// form alone (or the lowest-ranked person) sees the total without anyone recalculating.
+#[test]
+fn a_lone_filler_sees_the_total() {
+    let mut room = Room::new(&sum_form(), 1);
+    let fill = |name: &str, v: &str| Edit::SetFieldValue { name: name.into(), value: FieldValue::Text(v.into()) };
+    let first = room.person(1).prepare(fill("a", "2")).unwrap().payload;
+    room.send(1, first);
+    assert_eq!(value(room.person(1), "total"), ["2"], "the sender's own entry sets the total");
+    let second = room.person(1).prepare(fill("b", "3")).unwrap().payload;
+    room.send(1, second);
+    assert_eq!(value(room.person(1), "total"), ["5"]);
+    assert!(room.person(1).recalculate().unwrap().is_none(), "nothing is left to derive");
 }
 
 #[test]

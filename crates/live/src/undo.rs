@@ -7,7 +7,7 @@ use collab_live::ids::LiveId;
 
 use crate::apply::Versions;
 use crate::body::Body;
-use crate::entry::{Change, ListChange, ListOp, RemoveObject, SetObject, Target, Version};
+use crate::entry::{Change, ListChange, ListOp, SetObject, Target, Version};
 use crate::holds::Holds;
 
 /// The most actions one person can undo.
@@ -138,9 +138,12 @@ fn plan_for(done: &Done, versions: &Versions, holds: &Holds, me: (u32, u32), at_
             left += 1;
         }
     }
+    // What the action added leaves its list and stays, unlinked, so a Redo can put it back
+    // (review I4): a removed identity could never come back.
+    let mut taken_out = 0;
     for id in &done.adds {
         if mine(id) {
-            change.remove.push(RemoveObject { id: *id, base: done.version });
+            taken_out += 1;
         } else {
             left += 1;
         }
@@ -158,7 +161,7 @@ fn plan_for(done: &Done, versions: &Versions, holds: &Holds, me: (u32, u32), at_
         };
         change.lists.push(ListChange { owner: list.owner, path: list.path.clone(), op });
     }
-    let restored = change.set.len() + change.remove.len();
+    let restored = change.set.len() + taken_out;
     if restored == 0 && change.lists.is_empty() {
         return Plan::Refused { left: left.max(1), keep: false };
     }

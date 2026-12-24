@@ -80,7 +80,6 @@ pub enum MediaError {
 
 /// A change ready to send: the payload, and the live media its bodies name (D520), to upload
 /// first.
-#[derive(Debug)]
 pub struct Prepared {
     pub payload: String,
     pub media: Vec<[u8; 32]>,
@@ -107,6 +106,13 @@ impl StampSource for LiveStamps {
         let mut clock = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let id = clock.maker.as_mut().and_then(|maker| maker.take(1).ok()).unwrap_or(LiveId(0, 0));
         comment_name(&clock.document, id)
+    }
+}
+
+/// A payload holds people's text: Debug gives its length only.
+impl std::fmt::Debug for Prepared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Prepared").field("payload_len", &self.payload.len()).field("media", &self.media.len()).field("step", &self.step).finish()
     }
 }
 
@@ -177,6 +183,9 @@ pub struct PdfLiveEditor {
     clock: Arc<Mutex<Clock>>,
     /// Identities of objects this person adds; comment names have their own counter.
     maker: Option<IdMaker>,
+    /// The lowest identity counter still free for this person: past every one the log shows
+    /// them adding, so an editor that loaded again never gives one out twice (review I5).
+    id_floor: u32,
     next_action: u64,
     read_only: Option<ReadOnly>,
     pub media: MediaStore,
@@ -227,6 +236,9 @@ impl PdfLiveEditor {
         let clock = Arc::new(Mutex::new(Clock { document: document.to_owned(), now: 0, maker: None }));
         session.set_stamp_source(doc, Box::new(LiveStamps(clock.clone())));
         session.set_live_undo(doc, true);
+        // Only the room changes it: a screen path that commits straight to the session would
+        // change this person's copy and nobody else's (review C2).
+        session.set_live_only(doc, true);
         let read_only = read_only_of(&session, doc, objects.as_ref());
         Ok(Self {
             session,
@@ -235,6 +247,7 @@ impl PdfLiveEditor {
             versions,
             clock,
             maker: None,
+            id_floor: 0,
             next_action: 0,
             read_only,
             media: MediaStore::default(),
@@ -305,6 +318,13 @@ impl PdfLiveEditor {
     /// The room's time, in seconds, for the edits made from now on.
     pub fn set_now(&mut self, seconds: i64) {
         self.clock.lock().unwrap_or_else(PoisonError::into_inner).now = seconds;
+    }
+
+    /// What this person holds now, to let go once they have been quiet a while (D514).
+    pub fn own_holds(&self) -> Vec<Target> {
+        let Some(me) = self.participant else { return Vec::new() };
+        let now_ms = self.log_ms.max(self.clock.lock().unwrap_or_else(PoisonError::into_inner).now.saturating_mul(1000));
+        self.holds.all(now_ms).filter(|(_, holder)| holder.participant == me).map(|(target, _)| *target).collect()
     }
 
     /// What others hold now, and where on the pages, for the screen to mark (D500). A hold
@@ -380,6 +400,13 @@ impl PdfLiveEditor {
         out
     }
 
+    /// Number this person's next actions from `floor` on, at the least: the web host passes its
+    /// clock in milliseconds, so actions made before a reload and never sent stay apart from
+    /// those made after it (a version is the participant and the action).
+    pub fn set_action_floor(&mut self, floor: u64) {
+        self.next_action = self.next_action.max(floor);
+    }
+
     pub fn session(&self) -> &Session {
         &self.session
     }
@@ -419,6 +446,7 @@ impl PdfLiveEditor {
         if too_large {
             return Err(PrepareError::TooLarge);
         }
+        let floor = self.id_floor;
         let Some(maker) = self.maker.as_mut() else { return Err(PrepareError::NoPlace) };
         let changed = self.session.run_for_live(self.doc, edit)?;
         if changed.is_empty() {
@@ -426,15 +454,17 @@ impl PdfLiveEditor {
         }
         let objects = self.session.live_snapshot(self.doc).ok_or(PrepareError::NoChange)?;
         let action = self.next_action;
-        let mut change = diff(&changed, &objects, &self.ids, maker, &self.versions, action, changed.label.as_str())?;
-        // What the form calculated from this change is not part of it: the person who
-        // recalculates sends it (D516), so two people filling two fields don't collide on a total.
+        let mut change =
+            diff(&changed, &objects, &self.ids, &mut |count| fresh_ids(maker, floor, count), &self.versions, action, changed.label.as_str())?;
+        // What the form calculated from this change goes with it as derived values, under no hold
+        // (D516), so two people filling two fields don't collide on a total.
         let (roots, derived) = calculated(&objects, &self.ids, &change);
         let touched = change.set.iter().map(|s| s.id).chain(change.add.iter().map(|a| a.id)).collect::<Vec<_>>();
         let calculated_count = touched.iter().filter(|id| derived.contains(id)).count();
         if calculated_count > 0 && calculated_count < touched.len() {
-            change.set.retain(|s| !derived.contains(&s.id));
-            change.add.retain(|a| !derived.contains(&a.id));
+            let (calculated, own): (Vec<_>, Vec<_>) = std::mem::take(&mut change.set).into_iter().partition(|s| derived.contains(&s.id));
+            change.set = own;
+            change.derived = calculated;
             change.holds.retain(|t| !matches!(t, Target::Field(id) if roots.contains(id)));
         }
         let media = self.keep_media(&changed)?;
@@ -491,6 +521,7 @@ impl PdfLiveEditor {
         if names.is_empty() {
             return Ok(None);
         }
+        let floor = self.id_floor;
         let Some(maker) = self.maker.as_mut() else { return Err(PrepareError::NoPlace) };
         let changed = self.session.run_for_live(self.doc, Edit::SetCalculationOrder { names })?;
         if changed.is_empty() {
@@ -498,7 +529,7 @@ impl PdfLiveEditor {
         }
         let objects = self.session.live_snapshot(self.doc).ok_or(PrepareError::NoChange)?;
         let action = self.next_action;
-        let mut change = diff(&changed, &objects, &self.ids, maker, &self.versions, action, "Calculate")?;
+        let mut change = diff(&changed, &objects, &self.ids, &mut |count| fresh_ids(maker, floor, count), &self.versions, action, "Calculate")?;
         // Only what draws the calculated fields: the order itself stays as it is.
         let (_, derived) = calculated(&objects, &self.ids, &change);
         change.set.retain(|s| derived.contains(&s.id));
@@ -600,6 +631,12 @@ impl LiveEditor for PdfLiveEditor {
         let refused = |refusal: Refusal| Ok(Outcome { effect: Effect::NoEffect { reason: refusal.reason() }, read_stamp });
         if entry.seq.is_some() {
             self.log_ms = at_ms;
+            // New comments are dated by the room's time, never earlier (review I2).
+            let mut clock = self.clock.lock().unwrap_or_else(PoisonError::into_inner);
+            clock.now = clock.now.max(at_ms.div_euclid(1000));
+        }
+        if Some(entry.participant) == self.participant {
+            self.note_own(&entry_parsed);
         }
         // An own change in its place in the log goes into this person's Undo history.
         let recorded = entry.own && entry.seq.is_some();
@@ -618,7 +655,10 @@ impl LiveEditor for PdfLiveEditor {
                     return refused(Refusal::Waiting { by: by.iter().map(|h| h.participant.0).collect() });
                 }
                 return match self.apply_with(&change, &sender, true, recorded.then_some(true)) {
-                    Ok(()) => applied,
+                    Ok(()) => {
+                        self.apply_derived(&change, &sender);
+                        applied
+                    }
                     Err(refusal) => self.refusal(refusal, read_stamp),
                 };
             }
@@ -643,6 +683,7 @@ impl LiveEditor for PdfLiveEditor {
         if let Err(refusal) = self.apply_with(&change, &sender, losers.is_empty(), recorded.then_some(false)) {
             return self.refusal(refusal, read_stamp);
         }
+        self.apply_derived(&change, &sender);
         let seq = entry.seq.unwrap_or(collab_core::ids::Seq(u64::MAX));
         let text = kept_text(&change);
         for target in &change.holds {
@@ -659,7 +700,43 @@ impl LiveEditor for PdfLiveEditor {
     }
 }
 
+/// `count` new identities from `maker`, none below `floor`.
+fn fresh_ids(maker: &mut IdMaker, floor: u32, count: u32) -> Result<LiveId, collab_live::ids::IdError> {
+    let first = maker.take(count)?;
+    if first.1 >= floor {
+        return Ok(first);
+    }
+    let skip = floor.saturating_sub(first.1.saturating_add(count));
+    if skip > 0 {
+        maker.take(skip)?;
+    }
+    maker.take(count)
+}
+
 impl PdfLiveEditor {
+    /// Keep this person's numbers past an entry of theirs in the log: their actions and the
+    /// identities they added (review I5).
+    fn note_own(&mut self, entry: &Entry) {
+        let (Entry::Objects(change) | Entry::Step(change) | Entry::Derived(change)) = entry else { return };
+        self.next_action = self.next_action.max(change.action.saturating_add(1));
+        let me = self.participant.map(|p| p.0);
+        for add in &change.add {
+            if Some(add.id.0) == me {
+                self.id_floor = self.id_floor.max(add.id.1.saturating_add(1));
+            }
+        }
+    }
+
+    /// The values the form calculated from `change`: no hold, no version check, not in the
+    /// Undo history; a refusal (an object gone since) leaves the rest as it is.
+    fn apply_derived(&mut self, change: &Change, sender: &Sender) {
+        if change.derived.is_empty() {
+            return;
+        }
+        let derived = Change { action: change.action, label: change.label.clone(), set: change.derived.clone(), ..Change::default() };
+        let _ = self.apply_with(&derived, sender, false, None);
+    }
+
     /// Apply `change` from `sender`. With `record` (whether it is a step), it is this person's
     /// own change in its place in the log, and goes into their Undo history.
     fn apply_with(&mut self, change: &Change, sender: &Sender, check_versions: bool, record: Option<bool>) -> Result<(), Refusal> {

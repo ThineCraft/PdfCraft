@@ -1053,6 +1053,7 @@ impl Session {
     /// there are none: not a laid-out XFA form, JavaScript off, no such field, or no such script.
     /// What the scripts said or asked for is in [`Session::take_js_output`].
     pub fn run_sign_event(&mut self, id: DocId, field: &str, event: SignEvent) -> Result<bool, EditError> {
+        self.live_refuses(id)?;
         if self.get(id).is_none() {
             return Err(EditError::NoDocument);
         }
@@ -1108,6 +1109,7 @@ impl Session {
         target_id: Option<u64>,
         answers: &[Option<String>],
     ) -> Result<Outcome, EditError> {
+        self.live_refuses(id)?;
         self.run_javascript_job(id, script, (target, target_id), answers, None, false)
     }
 
@@ -1923,6 +1925,7 @@ impl Session {
         target: Option<&str>,
         target_id: Option<u64>,
     ) -> Result<PendingScript, EditError> {
+        self.live_refuses(id)?;
         if self.js_off {
             return Err(EditError::Invalid("JavaScript is disabled".into()));
         }
@@ -2062,6 +2065,7 @@ impl Session {
 
     /// Apply a current worker result, or discard it and reset the realm when the document changed.
     pub fn finish_javascript(&mut self, p: PendingScript, mut out: Outcome) -> Result<Outcome, EditError> {
+        self.live_refuses(p.id)?;
         if let Some(click) = &p.xfa {
             if !self.script_pending_current(&p) {
                 return Err(EditError::Invalid("document changed while the script was running".into()));

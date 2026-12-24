@@ -113,9 +113,11 @@ pub fn write_checkpoint(state: &Snapshot, at: Seq, stamp: Stamp, full: bool) -> 
     let (bytes, ids, base_len) = if rewrite {
         let mut doc = objects.clone();
         set_id(&mut doc, &entropy);
+        keep_unlinked(&mut doc, state).map_err(write)?;
         let bytes = write_full(&doc, &opts).map_err(write)?;
         let written = Document::open(Arc::new(bytes.clone())).map_err(write)?;
-        let ids = state.ids.renumbered(&match_numbers(objects, &written));
+        // Walked from the trailer as written, the kept list included.
+        let ids = state.ids.renumbered(&match_numbers(&doc, &written));
         let len = bytes.len();
         (bytes, ids, len)
     } else {
@@ -189,7 +191,7 @@ pub(crate) fn read_session_data(bytes: &Arc<Vec<u8>>, session_data: &[u8]) -> Re
 /// identity, with its version and canonical body, and every object removed. An object nothing
 /// refers to any more counts as absent, as a full rewrite leaves it out.
 pub fn fingerprint(state: &Snapshot) -> [u8; 32] {
-    let reachable = state.objects.as_ref().and_then(|doc| reachable_objects(doc).ok()).unwrap_or_default();
+    let reachable = state.objects.as_ref().and_then(linked_objects).unwrap_or_default();
     let mut out = Vec::new();
     for (id, version) in &state.versions.of {
         let object =
@@ -205,6 +207,43 @@ pub fn fingerprint(state: &Snapshot) -> [u8; 32] {
         out.extend_from_slice(&serde_json::to_vec(id).unwrap_or_default());
     }
     sha256(&out)
+}
+
+/// The trailer entry that keeps, in a rewrite, the objects the log changed that nothing refers to
+/// now (an Undo took them out of their lists): a Redo may refer to them again, in every editor,
+/// including one that joins from the rewrite (review I7).
+const KEPT_KEY: &[u8] = b"PdfCraftKept";
+
+/// Name in `doc`'s trailer, under [`KEPT_KEY`], every object the log changed and nothing refers
+/// to, in number order; an older list is replaced.
+fn keep_unlinked(doc: &mut Document, state: &Snapshot) -> Result<(), pdfcraft_cos::CosError> {
+    doc.trailer_mut().remove(KEPT_KEY);
+    let reachable = reachable_objects(doc)?;
+    let mut kept: Vec<pdfcraft_cos::ObjRef> = state
+        .versions
+        .of
+        .keys()
+        .filter(|id| !state.versions.removed(**id))
+        .filter_map(|id| state.ids.num_of(*id))
+        .filter(|r| !reachable.contains(&r.num) && doc.try_get(r.num).is_ok())
+        .collect();
+    kept.sort_unstable_by_key(|r| r.num);
+    kept.dedup_by_key(|r| r.num);
+    if !kept.is_empty() {
+        doc.trailer_mut().set(KEPT_KEY.to_vec(), Object::Array(kept.into_iter().map(Object::Ref).collect()));
+    }
+    Ok(())
+}
+
+/// The objects a full save reaches from the document's own entries, leaving out what only
+/// [`KEPT_KEY`] keeps: an unlinked object counts as absent however the editor came by it.
+fn linked_objects(doc: &Document) -> Option<std::collections::HashSet<u32>> {
+    if doc.trailer().get(KEPT_KEY).is_none() {
+        return reachable_objects(doc).ok();
+    }
+    let mut doc = doc.clone();
+    doc.trailer_mut().remove(KEPT_KEY);
+    reachable_objects(&doc).ok()
 }
 
 /// The file identifier: the base's first string, which an encrypted file's key comes from, and
@@ -224,7 +263,7 @@ fn set_id(doc: &mut Document, entropy: &[u8; 16]) {
 fn match_numbers(old: &Document, written: &Document) -> BTreeMap<u32, u32> {
     let mut moved = BTreeMap::new();
     let mut queue = VecDeque::new();
-    for key in [&b"Root"[..], b"Info"] {
+    for key in [&b"Root"[..], b"Info", KEPT_KEY] {
         if let (Some(a), Some(b)) = (old.trailer().get(key), written.trailer().get(key)) {
             pair(a, b, &mut moved, &mut queue);
         }

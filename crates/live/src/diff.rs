@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use collab_live::ids::{IdError, IdMaker, LiveId};
+use collab_live::ids::{IdError, LiveId};
 use pdfcraft_cos::{Document, ObjRef, Object};
 use pdfcraft_engine::ChangedObjects;
 use thiserror::Error;
@@ -33,12 +33,13 @@ pub enum DiffError {
 }
 
 /// The change `changed` makes to `doc` (the state the edit ran on), as `action` number `action`
-/// labelled `label`. New objects get identities from `maker`.
+/// labelled `label`. New objects get consecutive identities from `new_ids` (a count in, the
+/// first of that many out): the live client's allocator, which survives the editor loading again.
 pub fn diff(
     changed: &ChangedObjects,
     doc: &Document,
     ids: &IdTable,
-    maker: &mut IdMaker,
+    new_ids: &mut dyn FnMut(u32) -> Result<LiveId, IdError>,
     versions: &Versions,
     action: u64,
     label: &str,
@@ -52,14 +53,22 @@ pub fn diff(
     let mut local = ids.clone();
     if !added.is_empty() {
         let count = u32::try_from(added.len()).map_err(|_| IdError::Exhausted)?;
-        let first = maker.take(count)?;
+        let first = new_ids(count)?;
         for (offset, reference) in (0u32..).zip(&added) {
             local.assign(LiveId(first.0, first.1 + offset), reference.num);
         }
     }
     let id = |r: ObjRef| local.id_of(r).ok_or(DiffError::NoIdentity);
-    let mut change =
-        Change { action, label: label.to_owned(), holds: Vec::new(), set: Vec::new(), add: Vec::new(), remove: Vec::new(), lists: Vec::new() };
+    let mut change = Change {
+        action,
+        label: label.to_owned(),
+        holds: Vec::new(),
+        set: Vec::new(),
+        add: Vec::new(),
+        remove: Vec::new(),
+        lists: Vec::new(),
+        derived: Vec::new(),
+    };
     for reference in &added {
         let Some(Some(object)) = changed.after.get(reference) else { continue };
         change.add.push(AddObject { id: id(*reference)?, body: encode(object, &local)? });

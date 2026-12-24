@@ -183,3 +183,25 @@ fn live_restore_goes_back() {
     assert!(session.get(id).unwrap().info.annotations.is_empty(), "the view is read again");
     assert_eq!(session.save_bytes(id).unwrap(), saved, "the objects are as they were");
 }
+
+/// While a document is live, only the room changes it (review finding: screen paths such as a
+/// button's picture, camera enhance, flatten on save, scripts and signing bypassed the room).
+#[test]
+fn live_only_refuses_direct_changes() {
+    use pdfcraft_engine::LIVE_ONLY;
+    let bytes = blank(1);
+    let (mut session, id) = live(&bytes);
+    session.set_live_only(id, true);
+    let refused = |r: Result<(), EditError>| matches!(r, Err(EditError::ReadOnly(why)) if why == LIVE_ONLY);
+    assert!(refused(session.apply(id, note("Direct"))), "an edit made straight on the session");
+    assert!(refused(session.undo(id).map(|_| ())), "snapshot undo");
+    assert!(refused(session.redo(id).map(|_| ())), "snapshot redo");
+    assert!(refused(session.run_javascript(id, "1 + 1", None).map(|_| ())), "a script");
+    assert!(refused(session.run_sign_event(id, "Sig", pdfcraft_engine::js::SignEvent::Before).map(|_| ())), "a signature's script");
+    assert!(refused(session.mark_signed(id, bytes.clone(), None)), "a signed file replacing the document");
+    let changes = session.run_for_live(id, note("Through the room")).expect("the room's path still runs");
+    let (set, remove) = parts(&changes);
+    session.apply_objects(id, set, remove, RefreshScope::Document).expect("and its change applies");
+    session.set_live_only(id, false);
+    session.apply(id, note("After")).expect("direct edits come back when the room is left");
+}

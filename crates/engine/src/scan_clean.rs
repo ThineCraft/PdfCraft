@@ -192,6 +192,7 @@ impl Session {
     /// "Enhance scanned file" (none when nothing was cleaned), and return the report. Refused
     /// when the document changed since the job was taken.
     pub fn apply_scan_clean(&mut self, id: DocId, cleaned: ScanCleaned) -> Result<ScanCleanReport, EditError> {
+        self.live_refuses(id)?;
         let doc = self.get(id).ok_or(EditError::NoDocument)?;
         if doc.edit_generation() != cleaned.generation {
             return Err(EditError::Invalid("the document changed while its scans were being cleaned up; nothing was changed, try again".into()));

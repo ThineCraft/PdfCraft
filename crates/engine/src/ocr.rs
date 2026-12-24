@@ -1098,6 +1098,7 @@ impl Session {
     /// [`Self::apply_ocr`], but only while the document is still the one that was read; a stale
     /// result is refused with a named reason and nothing is written.
     pub fn apply_ocr_checked(&mut self, id: DocId, found: &[OcrPage], guard: &OcrGuard) -> Result<usize, String> {
+        self.live_refuses(id).map_err(|e| e.to_string())?;
         if guard.doc != id {
             return Err("the result belongs to another document".into());
         }
