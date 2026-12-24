@@ -11,7 +11,7 @@ use pdfcraft_engine::{DocId, Edit, EditError, RefreshScope, Session, Stamp, Stam
 use protocol::live::ParticipantNo;
 use thiserror::Error;
 
-use crate::apply::{Refusal, Versions, apply_change, kept_text};
+use crate::apply::{Refusal, Versions, apply_change, kept_text, size_of};
 use crate::body::{INLINE_STREAM_MAX, PLACEHOLDER_KEY, PLACEHOLDER_LEN_KEY, encode, placeholder_of, sha256};
 use crate::calc::calculated;
 use crate::diff::{DiffError, diff};
@@ -196,6 +196,8 @@ pub struct PdfLiveEditor {
     /// is judged at.
     log_ms: i64,
     notices: Vec<LiveNotice>,
+    /// The trailer size of `base`: where objects of the log and of checkpoint saves start.
+    saved_from: u32,
     base: Arc<Vec<u8>>,
     redacted: bool,
     history: PersonalHistory,
@@ -256,6 +258,7 @@ impl PdfLiveEditor {
             rank: None,
             log_ms,
             notices: Vec::new(),
+            saved_from: size_of(&base),
             base,
             redacted,
             history: PersonalHistory::default(),
@@ -606,6 +609,7 @@ impl LiveEditor for PdfLiveEditor {
         self.holds = snapshot.holds.clone();
         self.log_ms = snapshot.log_ms;
         self.base = snapshot.base.clone();
+        self.saved_from = size_of(&self.base);
         self.redacted = snapshot.redacted;
         self.media.set_missing(&snapshot.missing);
     }
@@ -742,7 +746,7 @@ impl PdfLiveEditor {
     fn apply_with(&mut self, change: &Change, sender: &Sender, check_versions: bool, record: Option<bool>) -> Result<(), Refusal> {
         let version = Version(sender.participant.0, change.action);
         let before = record.map(|_| self.before(change));
-        apply_change(&mut self.session, self.doc, &mut self.ids, &mut self.versions, &self.media, change, version, check_versions)?;
+        apply_change(&mut self.session, self.doc, &mut self.ids, &mut self.versions, &self.media, change, version, check_versions, self.saved_from)?;
         self.redacted |= change.label == APPLY_REDACTIONS;
         if let (Some(step), Some(sets)) = (record, before) {
             let bytes = sets.iter().map(|(_, _, body)| serde_json::to_vec(body).map_or(0, |b| b.len())).sum::<usize>()

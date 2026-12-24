@@ -2,6 +2,7 @@
 //! editor, the author's own included (D530).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use collab_live::ids::LiveId;
 use pdfcraft_cos::{Document, ObjRef, Object};
@@ -79,8 +80,33 @@ impl Refusal {
     }
 }
 
+/// The trailer `/Size` of the file checkpoints are written over: an object numbered from here on
+/// came from the log or from a checkpoint's save.
+pub(crate) fn size_of(base: &Arc<Vec<u8>>) -> u32 {
+    Document::open(base.clone()).ok().and_then(|doc| doc.trailer().int(b"Size")).map_or(0, |n| n.clamp(0, i64::from(u32::MAX)) as u32)
+}
+
+/// Whether object `num` of `cos` is a cross-reference stream a checkpoint's save wrote: one
+/// numbered from `saved_from`, the base file's size, on. The base's own stay as objects.
+pub(crate) fn is_saved_index(cos: &Document, num: u32, saved_from: u32) -> bool {
+    num >= saved_from
+        && cos.try_get(num).is_ok_and(
+            |object| matches!(&*object, Object::Stream(stream) if stream.dict.get(b"Type").and_then(Object::as_name) == Some(&b"XRef"[..])),
+        )
+}
+
+/// Where numbers for objects added from the room start: past every object `cos` holds or has
+/// changed, leaving out a checkpoint's own index. An editor that opened a checkpoint holds it and
+/// one that kept editing does not, and both must number the next objects alike.
+fn next_number(cos: &Document, saved_from: u32) -> u32 {
+    let held = cos.object_numbers().into_iter().rev().find(|&num| !is_saved_index(cos, num, saved_from)).unwrap_or(0);
+    let changed = cos.modified_objects().last().copied().unwrap_or(0);
+    held.max(changed).saturating_add(1)
+}
+
 /// Apply `change`, made as `version`, to document `doc` of `session`. With `check_versions`
 /// off, what it sets replaces whatever is there: a race the change won, or a derived value.
+/// `saved_from` is the size of the file checkpoints are written over ([`size_of`]).
 #[allow(clippy::too_many_arguments)]
 pub fn apply_change(
     session: &mut Session,
@@ -91,6 +117,7 @@ pub fn apply_change(
     change: &Change,
     version: Version,
     check_versions: bool,
+    saved_from: u32,
 ) -> Result<(), Refusal> {
     let cos = session.live_snapshot(doc).ok_or(Refusal::Invalid)?;
     let current = |id: LiveId| -> Option<(ObjRef, Object)> {
@@ -121,7 +148,7 @@ pub fn apply_change(
         }
     }
     let mut next_ids = ids.clone();
-    let mut next = session.next_object_number(doc);
+    let mut next = next_number(&cos, saved_from);
     for added in &change.add {
         if ids.num_of(added.id).is_some() || versions.removed(added.id) || added.id.0 == 0 {
             return Err(Refusal::Malformed);

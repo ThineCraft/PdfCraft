@@ -151,6 +151,70 @@ fn checkpoint_reopens_with_every_change() {
     assert_eq!(fingerprint(&late.snapshot()), fingerprint(&ann.snapshot()));
 }
 
+/// Six pages of text from another PDF maker (PyMuPDF), not PdfCraft's own blank pages: found in
+/// the browser check, where a newcomer from the checkpoint saw one empty page.
+#[test]
+fn a_newcomer_from_another_makers_file_sees_every_page() {
+    let base = Arc::new(include_bytes!("../data/other-maker-pages.pdf").to_vec());
+    let mut ann = editor(&base, 1);
+    let pages = |editor: &PdfLiveEditor| editor.session().get(editor.doc()).unwrap().info.pages.len();
+    assert_eq!(pages(&ann), 6);
+    let mut log = Log::default();
+    log.0.push((1, ann.prepare(note(0, "From Ann")).unwrap().payload));
+    log.apply_from(0, &mut ann, 1);
+    let checkpoint = checkpoint(&ann, &log, false);
+    let late = PdfLiveEditor::open_checkpoint(
+        Session::new().with_clock(|| CLOCK),
+        "room.pdf",
+        Arc::new(checkpoint.bytes.clone()),
+        &checkpoint.session_data,
+        "doc",
+    )
+    .unwrap();
+
+    assert_eq!(pages(&late), 6, "the newcomer has every page");
+    assert_eq!(notes(&late), notes(&ann));
+    assert_eq!(fingerprint(&late.snapshot()), fingerprint(&ann.snapshot()));
+}
+
+/// Found in the browser check: a person who reloaded opened the checkpoint, someone who kept
+/// editing did not, and their next checkpoints numbered the new comment's objects apart.
+#[test]
+fn the_next_checkpoint_is_alike_from_a_reload_and_from_a_running_editor() {
+    let other_maker = Arc::new(include_bytes!("../data/other-maker-pages.pdf").to_vec());
+    for (name, base) in [("PdfCraft's blank page", blank(1)), ("another maker's file", other_maker)] {
+        for adds_objects in [true, false] {
+            let mut ann = editor(&base, 1);
+            let mut log = Log::default();
+            log.0.push((1, ann.prepare(note(0, "Before the reload")).unwrap().payload));
+            log.apply_from(0, &mut ann, 1);
+            let first = checkpoint(&ann, &log, false);
+            let mut late = PdfLiveEditor::open_checkpoint(
+                Session::new().with_clock(|| CLOCK),
+                "room.pdf",
+                Arc::new(first.bytes.clone()),
+                &first.session_data,
+                "doc",
+            )
+            .unwrap();
+            late.set_participant(ParticipantNo(3));
+            late.set_now(1_800_000_000);
+            let edit = match (adds_objects, note_index(&late, 0, 0)) {
+                (false, Some(index)) => Edit::SetAnnotationContents { page: 0, index, text: "Changed after the reload".into() },
+                _ => note(0, "After the reload"),
+            };
+            let from = log.0.len();
+            log.0.push((3, late.prepare(edit).unwrap().payload));
+            log.apply_from(from, &mut ann, 1);
+            log.apply_from(from, &mut late, 3);
+            let (a, b) = (checkpoint(&ann, &log, false), checkpoint(&late, &log, false));
+
+            assert!(a.bytes == b.bytes, "{name}, new objects {adds_objects}: the same file from the running editor and the reloaded one");
+            assert_eq!(a.session_data, b.session_data, "{name}, new objects {adds_objects}");
+        }
+    }
+}
+
 fn signed_blank() -> Arc<Vec<u8>> {
     let key = PrivateKey::generate_p256().unwrap();
     let name = Name::build("Live tester", "", "", "", "");

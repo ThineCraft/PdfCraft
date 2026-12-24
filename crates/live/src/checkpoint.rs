@@ -22,7 +22,7 @@ use protocol::live::ParticipantNo;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::apply::Versions;
+use crate::apply::{Versions, is_saved_index};
 use crate::body::{encode, sha256};
 use crate::editor::{Restored, Snapshot};
 use crate::entry::{FORMAT, Target, Version};
@@ -102,8 +102,8 @@ pub fn write_checkpoint(state: &Snapshot, at: Seq, stamp: Stamp, full: bool) -> 
     let seed = sha256(&seed);
     let mut entropy = [0u8; 16];
     entropy.copy_from_slice(&seed[..16]);
-    let opts = SaveOptions {
-        mod_date: Some(pdf_date(stamp.at_ms.div_euclid(1000))),
+    let opts = |dated: bool| SaveOptions {
+        mod_date: dated.then(|| pdf_date(stamp.at_ms.div_euclid(1000))),
         // What nobody refers to any more stays, as it does in every editor: an Undo may refer to
         // it again.
         drop_unlinked: false,
@@ -114,7 +114,7 @@ pub fn write_checkpoint(state: &Snapshot, at: Seq, stamp: Stamp, full: bool) -> 
         let mut doc = objects.clone();
         set_id(&mut doc, &entropy);
         keep_unlinked(&mut doc, state).map_err(write)?;
-        let bytes = write_full(&doc, &opts).map_err(write)?;
+        let bytes = write_full(&doc, &opts(true)).map_err(write)?;
         let written = Document::open(Arc::new(bytes.clone())).map_err(write)?;
         // Walked from the trailer as written, the kept list included.
         let ids = state.ids.renumbered(&match_numbers(&doc, &written));
@@ -122,9 +122,13 @@ pub fn write_checkpoint(state: &Snapshot, at: Seq, stamp: Stamp, full: bool) -> 
         (bytes, ids, len)
     } else {
         let mut doc = Document::open(state.base.clone()).map_err(write)?;
-        doc.overlay_changes_from(objects).map_err(write)?;
+        // The date goes only into an information dictionary the file already has: a new one
+        // would be an object of this checkpoint alone, which an editor that opens the checkpoint
+        // holds and one that kept editing does not, and their next new objects would part.
+        let dated = doc.trailer().get(b"Info").is_some();
+        doc.overlay_changes_from(&without_saved_index(objects, &doc)).map_err(write)?;
         set_id(&mut doc, &entropy);
-        (write_incremental(&doc, &opts).map_err(write)?, state.ids.clone(), state.base.len())
+        (write_incremental(&doc, &opts(dated)).map_err(write)?, state.ids.clone(), state.base.len())
     };
     let data = SessionData {
         format: FORMAT.to_owned(),
@@ -244,6 +248,23 @@ fn linked_objects(doc: &Document) -> Option<std::collections::HashSet<u32>> {
     let mut doc = doc.clone();
     doc.trailer_mut().remove(KEPT_KEY);
     reachable_objects(&doc).ok()
+}
+
+/// `objects` without the cross-reference stream a checkpoint's save wrote, and with `base`'s
+/// trailer size: an editor that opened a checkpoint holds that index, and a trailer size that
+/// counts it, where an editor that kept editing holds neither. Neither is a change of the log's,
+/// so neither goes into a later checkpoint or moves its numbers. The base's own indexes stay as
+/// they are: a signed revision must not change.
+fn without_saved_index(objects: &Document, base: &Document) -> Document {
+    let size = base.trailer().int(b"Size").map_or(0, |n| n.clamp(0, i64::from(u32::MAX)) as u32);
+    let mut out = objects.clone();
+    out.trailer_mut().set(b"Size".to_vec(), Object::Int(i64::from(size)));
+    for num in objects.object_numbers() {
+        if is_saved_index(objects, num, size) {
+            out.free(pdfcraft_cos::ObjRef::new(num, objects.generation(num)));
+        }
+    }
+    out
 }
 
 /// The file identifier: the base's first string, which an encrypted file's key comes from, and
