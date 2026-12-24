@@ -423,6 +423,12 @@ impl PdfCraftApp {
             script_shown: None,
             posted_notices: Vec::new(),
             last_edit_refusal: None,
+            live: None,
+            live_now_override: None,
+            live_typing: Default::default(),
+            live_presence: None,
+            live_refused: None,
+            live_doc: None,
             notices: craft::ui::notices::NoticeCenter::new(),
             progress_requests: Vec::new(),
             progress_cards: Default::default(),
@@ -848,6 +854,7 @@ impl PdfCraftApp {
     fn logic_unguarded(&mut self, ctx: &egui::Context) {
         #[cfg(test)]
         self.injected_panic(crate::frame_guard::FramePart::Logic);
+        self.live_logic(ctx);
         // Files the operating system asked to open reach the intake before this frame opens it.
         if let Some(poll) = &self.os_events {
             poll();
@@ -944,6 +951,7 @@ impl PdfCraftApp {
         #[cfg(test)]
         self.injected_panic(crate::frame_guard::FramePart::Ui);
         let ctx = ui.ctx().clone();
+        self.live_strip(&ctx);
         // The preference can change the translation language immediately. Track font installation
         // separately so that the next frame also uses the new language's font order.
         let lang = i18n::Lang::from_pref(&self.language);

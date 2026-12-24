@@ -217,7 +217,7 @@ impl PdfCraftApp {
             }
             _ => Vec::new(),
         };
-        match self.session.apply(id, edit.clone()) {
+        match self.apply_routed(id, edit.clone()) {
             Ok(()) => {
                 let Some(doc) = self.session.get(id) else { return Ok(()) };
                 let info = &doc.info;
@@ -322,7 +322,11 @@ impl PdfCraftApp {
                     }
                 }
                 let message = if matches!(edit, Edit::MoveObjects { .. }) { crate::object_ui::move_error(&e) } else { e.to_string() };
-                let text = crate::i18n::fmt(tl!("{label} failed: {e}"), &[("label", &crate::i18n::edit_label(&label)), ("e", &message)]);
+                // The room's refusal is said as it is (D524).
+                let text = match self.live_refused.take() {
+                    Some(text) => text,
+                    None => crate::i18n::fmt(tl!("{label} failed: {e}"), &[("label", &crate::i18n::edit_label(&label)), ("e", &message)]),
+                };
                 self.last_edit_refusal = Some(text.clone());
                 self.notify(text);
                 Err(e)
@@ -397,6 +401,11 @@ impl PdfCraftApp {
     fn history_step(&mut self, ctx: &egui::Context, undo: bool) {
         let Some((i, id)) = self.active_ids() else { return };
         if !self.close_text_editors(ctx, i, id) {
+            return;
+        }
+        // Editing together, Undo takes back only this person's own last action (D517).
+        if self.live.is_some() {
+            self.live_history(ctx, i, id, !undo);
             return;
         }
         let target_image = self.views.get(i).and_then(|v| v.session.image_selection.as_ref()).and_then(|s| {

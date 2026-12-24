@@ -20,8 +20,13 @@ craft-web-host = { git = "https://github.com/storytold/craft-libs", rev = "9888a
 eframe = { workspace = true, features = ["default_fonts", "glow", "persistence", "accesskit"] }
 egui = { workspace = true, features = ["default_fonts", "monochrome_emoji_fonts"] }
 serde_json = { workspace = true }
+log = { workspace = true }
+# Editing together in a ShareCraft live room: PdfCraft's seat adapter and the shared seat.
+pdfcraft-engine = { workspace = true }
+pdfcraft-live = { workspace = true }
+live-seat = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen-futures = "0.4"
-web-sys = { version = "0.3", features = ["Window", "Document", "Element", "HtmlCanvasElement", "HtmlElement", "Location", "Url", "UrlSearchParams", "Response", "Event", "MessageEvent", "EventTarget", "CustomEvent", "CustomEventInit"] }
+web-sys = { version = "0.3", features = ["Window", "Document", "Element", "HtmlCanvasElement", "HtmlElement", "Location", "Url", "UrlSearchParams", "Response", "Event", "MessageEvent", "EventTarget", "CustomEvent", "CustomEventInit", "Storage", "Performance"] }
 js-sys = "0.3"

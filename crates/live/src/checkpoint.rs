@@ -69,6 +69,10 @@ struct SessionData {
     removed: Vec<LiveId>,
     holds: Vec<StoredHold>,
     log_ms: i64,
+    /// The file was rewritten after a redaction: every later checkpoint is a rewrite too, so an
+    /// editor that joins from it writes what the others do.
+    #[serde(default)]
+    rewritten: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -91,7 +95,9 @@ pub fn write_checkpoint(state: &Snapshot, at: Seq, stamp: Stamp, full: bool) -> 
         return Err(CheckpointError::MissingMedia);
     }
     let write = |e: pdfcraft_cos::CosError| CheckpointError::Write(e.to_string());
-    let mut seed = sha256(&state.base).to_vec();
+    let rewrite = full || state.redacted;
+    // A rewrite depends only on the agreed objects, never on the file an editor started from.
+    let mut seed = if rewrite { fingerprint(state).to_vec() } else { sha256(&state.base).to_vec() };
     seed.extend_from_slice(&at.0.to_be_bytes());
     let seed = sha256(&seed);
     let mut entropy = [0u8; 16];
@@ -104,7 +110,7 @@ pub fn write_checkpoint(state: &Snapshot, at: Seq, stamp: Stamp, full: bool) -> 
         id_entropy: Some(entropy),
         ..SaveOptions::default()
     };
-    let (bytes, ids, base_len) = if full || state.redacted {
+    let (bytes, ids, base_len) = if rewrite {
         let mut doc = objects.clone();
         set_id(&mut doc, &entropy);
         let bytes = write_full(&doc, &opts).map_err(write)?;
@@ -139,6 +145,7 @@ pub fn write_checkpoint(state: &Snapshot, at: Seq, stamp: Stamp, full: bool) -> 
             })
             .collect(),
         log_ms: state.log_ms,
+        rewritten: rewrite,
     };
     let session_data = serde_json::to_vec(&data).map_err(|e| CheckpointError::Write(e.to_string()))?;
     if session_data.len() > MAX_SESSION_DATA {
@@ -175,7 +182,7 @@ pub(crate) fn read_session_data(bytes: &Arc<Vec<u8>>, session_data: &[u8]) -> Re
             return Err(CheckpointError::Malformed("a target is held twice"));
         }
     }
-    Ok(Restored { ids, versions, holds, log_ms: data.log_ms, base })
+    Ok(Restored { ids, versions, holds, log_ms: data.log_ms, base, redacted: data.rewritten })
 }
 
 /// The digest editors compare to know they agree: every object changed since the base, by

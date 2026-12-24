@@ -219,8 +219,15 @@ fn redaction_checkpoint_removes_text() {
     .unwrap();
 
     assert_eq!(fingerprint(&late.snapshot()), fingerprint(&ann.snapshot()), "the rewritten state agrees");
-    let again = write_checkpoint(&late.snapshot(), Seq(log.0.len() as u64 + 1), RoomStamp { at_ms: 1_900_000_000_000, seed: 3 }, false).unwrap();
-    assert!(again.bytes.starts_with(&checkpoint.bytes), "later checkpoints are written over the rewrite");
+    // Every editor writes the next checkpoint alike, whether it saw the redaction or joined
+    // from the rewrite: after a redaction, each checkpoint is a rewrite.
+    let at = Seq(log.0.len() as u64 + 1);
+    let stamp = RoomStamp { at_ms: 1_900_000_000_000, seed: 3 };
+    let late_next = write_checkpoint(&late.snapshot(), at, stamp, false).unwrap();
+    let ann_next = write_checkpoint(&ann.snapshot(), at, stamp, false).unwrap();
+    assert!(late_next.bytes == ann_next.bytes, "the late editor's next checkpoint is the same file");
+    assert_eq!(late_next.session_data, ann_next.session_data);
+    assert!(!all_text(&late_next.bytes).windows(7).any(|w| w == b"pelican"));
 }
 
 #[test]

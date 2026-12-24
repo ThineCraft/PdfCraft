@@ -84,6 +84,8 @@ pub enum MediaError {
 pub struct Prepared {
     pub payload: String,
     pub media: Vec<[u8; 32]>,
+    /// A document step, shown once the room has put it in order (D511).
+    pub step: bool,
 }
 
 /// The time and the names a live document's edits use: the room's clock, and comment names made
@@ -129,6 +131,25 @@ impl std::fmt::Debug for LiveNotice {
                 .finish(),
         }
     }
+}
+
+/// What kind of thing someone holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeldKind {
+    Comment,
+    Field,
+    Page,
+    Document,
+}
+
+/// Something another person holds, and where it is: page (from 0) and, for a comment or field,
+/// its rectangle in PDF user space.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HeldPlace {
+    pub participant: u32,
+    pub kind: HeldKind,
+    pub page: usize,
+    pub rect: Option<[f64; 4]>,
 }
 
 /// A copy of what is shown, to go back to.
@@ -182,7 +203,7 @@ impl PdfLiveEditor {
     pub fn open(session: Session, name: &str, bytes: Arc<Vec<u8>>, document: &str) -> Result<Self, EditError> {
         Self::open_with(session, name, bytes.clone(), document, |objects| {
             let ids = objects.map(IdTable::from_base).unwrap_or_default();
-            Ok(Restored { ids, versions: Versions::default(), holds: Holds::default(), log_ms: 0, base: bytes })
+            Ok(Restored { ids, versions: Versions::default(), holds: Holds::default(), log_ms: 0, base: bytes, redacted: false })
         })
     }
 
@@ -202,7 +223,7 @@ impl PdfLiveEditor {
     ) -> Result<Self, EditError> {
         let doc = session.open_new(name, bytes).map_err(|e| EditError::Invalid(e.to_string()))?;
         let objects = session.live_snapshot(doc);
-        let Restored { ids, versions, holds, log_ms, base } = state(objects.as_ref())?;
+        let Restored { ids, versions, holds, log_ms, base, redacted } = state(objects.as_ref())?;
         let clock = Arc::new(Mutex::new(Clock { document: document.to_owned(), now: 0, maker: None }));
         session.set_stamp_source(doc, Box::new(LiveStamps(clock.clone())));
         session.set_live_undo(doc, true);
@@ -223,7 +244,7 @@ impl PdfLiveEditor {
             log_ms,
             notices: Vec::new(),
             base,
-            redacted: false,
+            redacted,
             history: PersonalHistory::default(),
             kinds: HashMap::new(),
         })
@@ -284,6 +305,79 @@ impl PdfLiveEditor {
     /// The room's time, in seconds, for the edits made from now on.
     pub fn set_now(&mut self, seconds: i64) {
         self.clock.lock().unwrap_or_else(PoisonError::into_inner).now = seconds;
+    }
+
+    /// What others hold now, and where on the pages, for the screen to mark (D500). A hold
+    /// lapses by the room's time or the clock set by [`Self::set_now`], whichever is later.
+    pub fn held_places(&self) -> Vec<HeldPlace> {
+        let Some(cos) = self.objects() else { return Vec::new() };
+        let now_ms = self.log_ms.max(self.clock.lock().unwrap_or_else(PoisonError::into_inner).now.saturating_mul(1000));
+        let pages = pdfcraft_annot::page_refs(&cos).unwrap_or_default();
+        let resolve = |o: &Object| -> Option<Object> {
+            match o {
+                Object::Ref(r) => cos.try_get(r.num).ok().map(|a| (*a).clone()),
+                other => Some(other.clone()),
+            }
+        };
+        let number = |o: &Object| match o {
+            Object::Int(i) => Some(*i as f64),
+            Object::Real(r) => Some(*r),
+            _ => None,
+        };
+        let rect_of = |num: u32| -> Option<[f64; 4]> {
+            let object = cos.try_get(num).ok()?;
+            let rect = object.as_dict()?.get(b"Rect").and_then(resolve)?;
+            let Object::Array(values) = rect else { return None };
+            let v: Vec<f64> = values.iter().filter_map(|o| resolve(o).as_ref().and_then(number)).collect();
+            let [a, b, c, d] = v.as_slice() else { return None };
+            Some([a.min(*c), b.min(*d), a.max(*c), b.max(*d)])
+        };
+        // The page whose /Annots lists object `num`.
+        let page_listing = |num: u32| -> Option<usize> {
+            pages.iter().position(|page| {
+                let annots = cos.try_get(page.num).ok().and_then(|p| p.as_dict().and_then(|d| d.get(b"Annots")).and_then(resolve));
+                matches!(annots, Some(Object::Array(items)) if items.iter().any(|i| matches!(i, Object::Ref(r) if r.num == num)))
+            })
+        };
+        // A field's first widget: the field itself, or its first kid.
+        let widget_of = |num: u32| -> Option<u32> {
+            let object = cos.try_get(num).ok()?;
+            let dict = object.as_dict()?;
+            if dict.contains(b"Rect") {
+                return Some(num);
+            }
+            match dict.get(b"Kids").and_then(resolve)? {
+                Object::Array(kids) => kids.iter().find_map(|k| if let Object::Ref(r) = k { Some(r.num) } else { None }),
+                _ => None,
+            }
+        };
+        let me = self.participant.map(|p| p.0);
+        let mut out = Vec::new();
+        for (target, holder) in self.holds.all(now_ms) {
+            if Some(holder.participant.0) == me {
+                continue;
+            }
+            let participant = holder.participant.0;
+            let place = match target {
+                Target::Document => Some(HeldPlace { participant, kind: HeldKind::Document, page: 0, rect: None }),
+                Target::Page(id) => self.ids.num_of(*id).and_then(|r| pages.iter().position(|p| p.num == r.num)).map(|page| HeldPlace {
+                    participant,
+                    kind: HeldKind::Page,
+                    page,
+                    rect: None,
+                }),
+                Target::Comment(id) => self.ids.num_of(*id).and_then(|r| {
+                    let page = page_listing(r.num)?;
+                    Some(HeldPlace { participant, kind: HeldKind::Comment, page, rect: rect_of(r.num) })
+                }),
+                Target::Field(id) => self.ids.num_of(*id).and_then(|r| widget_of(r.num)).and_then(|widget| {
+                    let page = page_listing(widget)?;
+                    Some(HeldPlace { participant, kind: HeldKind::Field, page, rect: rect_of(widget) })
+                }),
+            };
+            out.extend(place);
+        }
+        out
     }
 
     pub fn session(&self) -> &Session {
@@ -347,7 +441,7 @@ impl PdfLiveEditor {
         self.next_action += 1;
         let document_wide = route == Route::Step || change.holds.contains(&Target::Document);
         let entry = if document_wide { Entry::Step(Change { holds: vec![Target::Document], ..change }) } else { Entry::Objects(change) };
-        Ok(Prepared { payload: write(&entry)?, media })
+        Ok(Prepared { payload: write(&entry)?, media, step: document_wide })
     }
 
     /// Keep the large stream data an edit made, to upload before its change; refused over
@@ -417,7 +511,7 @@ impl PdfLiveEditor {
         }
         let media = self.keep_media(&changed)?;
         self.next_action += 1;
-        Ok(Some(Prepared { payload: write(&Entry::Derived(change))?, media }))
+        Ok(Some(Prepared { payload: write(&Entry::Derived(change))?, media, step: false }))
     }
 
     /// The live media shown as placeholders, to fetch.
@@ -494,6 +588,12 @@ impl LiveEditor for PdfLiveEditor {
         // judged again once the server has put it in order.
         let read_stamp = entry.stamp.is_none();
         let at_ms = entry.stamp.map_or(self.log_ms, |stamp| stamp.at_ms.max(self.log_ms));
+        // The room stamps this person's own entries with their rank (D501).
+        if entry.own
+            && let Some(rank) = entry.rank
+        {
+            self.rank = Some(rank);
+        }
         let rank = entry.rank.or(if entry.own { self.rank } else { None }).unwrap_or(entry.participant.0);
         let sender = Sender { participant: entry.participant, rank };
         let applied = Ok(Outcome { effect: Effect::Applied, read_stamp });
@@ -621,7 +721,7 @@ impl PdfLiveEditor {
                 self.kinds.insert(action, if redo { Kind::Redo } else { Kind::Undo });
                 let media = change.set.iter().flat_map(|s| s.body.media()).collect();
                 let entry = if step { Entry::Step(change) } else { Entry::Objects(change) };
-                Ok(Undo::Ready { prepared: Prepared { payload: write(&entry)?, media }, report })
+                Ok(Undo::Ready { prepared: Prepared { payload: write(&entry)?, media, step }, report })
             }
         }
     }
@@ -678,4 +778,6 @@ pub(crate) struct Restored {
     pub(crate) holds: Holds,
     pub(crate) log_ms: i64,
     pub(crate) base: Arc<Vec<u8>>,
+    /// The checkpoint was a rewrite: later ones are rewrites too.
+    pub(crate) redacted: bool,
 }

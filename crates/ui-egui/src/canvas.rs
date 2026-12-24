@@ -424,6 +424,8 @@ pub struct PageSession {
     pub(crate) menu_for: Option<(usize, Owner)>,
     /// A right-click of this pass that a page control kept for itself (a picture's crop): the page's menu stays shut.
     pub(crate) context_held: bool,
+    /// What others hold while the document is edited together, drawn over the pages.
+    pub(crate) live_marks: Vec<crate::live::HeldMark>,
 }
 
 impl PageSession {
@@ -435,6 +437,7 @@ impl PageSession {
     /// The session of a newly opened document.
     fn new(info: &DocInfo, highlight_fields: bool) -> Self {
         Self {
+            live_marks: Vec::new(),
             placed: Vec::new(),
             text: TextSelectState::default(),
             select_dragged: false,
@@ -1440,6 +1443,7 @@ fn page_body(ui: &mut egui::Ui, body: &PageBody<'_>, callbacks: &mut PageCallbac
         .collect();
     for (page, xf, _) in &tabs {
         crate::shown_boxes::paint_shown(ui.painter(), xf, cx.info, *page, cx.shown_boxes);
+        crate::live::paint_marks(ui.painter(), xf, cx.info, *page, &session.live_marks);
     }
     // 5. The overlays.
     page_overlays::PageBackdrop::new(

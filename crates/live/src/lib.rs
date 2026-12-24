@@ -16,4 +16,5 @@ pub mod ids;
 pub mod lists;
 pub mod media;
 pub mod routes;
+pub mod seat;
 pub mod undo;

@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 collab-core = { workspace = true }
 collab-live = { workspace = true }
+live-seat = { workspace = true }
 protocol = { workspace = true }
 pdfcraft-annot = { workspace = true }
 pdfcraft-cos = { workspace = true }

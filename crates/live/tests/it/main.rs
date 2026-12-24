@@ -6,4 +6,5 @@ mod editors;
 mod holds;
 mod ids;
 mod personal;
+mod seat;
 mod support;

@@ -7,6 +7,7 @@
 
 #[cfg(any(target_arch = "wasm32", test))]
 mod api;
+mod live;
 
 #[cfg(target_arch = "wasm32")]
 fn main() {
@@ -83,6 +84,9 @@ fn main() {
                     // same-origin page embedding PdfCraft in an iframe (such as the Nextcloud
                     // app), or `data-host="page"` on the canvas, a host that runs the module in
                     // its own document.
+                    // On while the document is edited together: the host's opens and saves stop.
+                    let live_flag = std::rc::Rc::new(std::cell::Cell::new(false));
+                    let mut live_host = None;
                     if let Some(bridge) = app_canvas().as_ref().and_then(host::Bridge::connect) {
                         // `?author=`: the host's name for the user signs their comments,
                         // unless they chose a name in PdfCraft (the web default is "Guest").
@@ -95,8 +99,10 @@ fn main() {
                         // is the one a save stores at the host (`host_intake`).
                         let (host_intake, host_opens) = craft::platform::open::FileIntake::new(wake.clone());
                         app.host_intake = Some(host_intake);
-                        bridge.listen(host_opens);
-                        app.host_save = Some(bridge.save_fn());
+                        bridge.listen(host_opens, live_flag.clone());
+                        app.host_save = Some(bridge.save_fn(live_flag.clone()));
+                        // A ShareCraft page may start a live session in this frame (`live`).
+                        live_host = live::web::LiveHost::connect(cc.egui_ctx.clone(), live_flag.clone());
                         // The host gave this page one document, and saves store that document
                         // whichever tab is in front: no opening, creating or closing it here.
                         app.files_locked = true;
@@ -115,7 +121,7 @@ fn main() {
                         app.attach_control(craft::automation::ControlChannel::new(receiver));
                         api::install(requests, wake);
                     }
-                    Ok(Box::new(app))
+                    Ok(Box::new(WebShell { app, live: live_host }))
                 }),
             )
             .await;
@@ -203,6 +209,7 @@ fn app_canvas() -> Option<web_sys::HtmlCanvasElement> {
 ///   couldn't start.
 #[cfg(target_arch = "wasm32")]
 mod host {
+    use std::cell::Cell;
     use std::rc::Rc;
     use std::sync::Arc;
 
@@ -242,17 +249,28 @@ mod host {
         }
 
         /// Hear `pdfcraft:open` and hand the file to the app's intake, like a `?file=` download.
-        pub fn listen(&self, opens: IntakeSender) {
+        /// While `live` is on, the room's document is the only one: an open is ignored.
+        pub fn listen(&self, opens: IntakeSender, live: Rc<Cell<bool>>) {
             self.host.listen(move |message| {
                 if let Message::Open { name, data } = message {
+                    if !crate::live::gate::accepts_open(live.get()) {
+                        eframe::web_sys::console::warn_1(&"PdfCraft: the document is being edited together; the host's open is ignored".into());
+                        return;
+                    }
                     queue_open(&name, &data, &opens);
                 }
             });
         }
 
-        pub fn save_fn(&self) -> pdfcraft_ui_egui::HostSaveFn {
+        /// While `live` is on, the room keeps the file: nothing is posted.
+        pub fn save_fn(&self, live: Rc<Cell<bool>>) -> pdfcraft_ui_egui::HostSaveFn {
             let host = self.host.clone();
-            Box::new(move |name, bytes, save_as| host.post_save(name, bytes, None, save_as))
+            Box::new(move |name, bytes, save_as| {
+                if !crate::live::gate::posts_save(live.get()) {
+                    return Ok(());
+                }
+                host.post_save(name, bytes, None, save_as)
+            })
         }
 
         pub fn dirty_fn(&self) -> pdfcraft_ui_egui::HostDirtyFn {
@@ -285,6 +303,47 @@ mod host {
             return;
         }
         opens.open_bytes(name, Arc::from(view.to_vec()));
+    }
+}
+
+/// The app with the live host beside it: while a ShareCraft page edits the document together,
+/// every call into the app runs with the room's session lent to it.
+#[cfg(target_arch = "wasm32")]
+struct WebShell {
+    app: pdfcraft_ui_egui::PdfCraftApp,
+    live: Option<live::web::LiveHost>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl WebShell {
+    fn run<T>(&mut self, call: impl FnOnce(&mut pdfcraft_ui_egui::PdfCraftApp) -> T) -> T {
+        match self.live.clone() {
+            Some(live) => live.during(&mut self.app, call),
+            None => call(&mut self.app),
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl eframe::App for WebShell {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        self.run(|app| eframe::App::raw_input_hook(app, ctx, raw));
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        eframe::App::save(&mut self.app, storage);
+    }
+
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        eframe::App::on_exit(&mut self.app, gl);
+    }
+
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.run(|app| eframe::App::logic(app, ctx, frame));
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        self.run(|app| eframe::App::ui(app, ui, frame));
     }
 }
 

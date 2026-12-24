@@ -290,3 +290,21 @@ fn page_content_hold_leaves_comments_open() {
     assert!(outcomes.iter().all(|o| o.effect == Effect::Applied), "{:?}", outcomes.iter().map(why).collect::<Vec<_>>());
     assert_eq!(texts(&ann, 0).len(), 2);
 }
+
+#[test]
+fn held_places_say_where_others_hold() {
+    use pdfcraft_live::editor::{HeldKind, HeldPlace};
+    let (mut room, mut ann, mut ben, _) = room_with_note();
+    room.say(&mut ann, "Ann's", T0);
+    room.catch_up(&mut ann);
+    room.catch_up(&mut ben);
+    let rect = {
+        let doc = ben.editor.session().get(ben.editor.doc()).unwrap();
+        let note = doc.info.annotations.iter().find(|a| a.page == 0 && a.subtype == "Text").unwrap();
+        note.rect.map(f64::from)
+    };
+    ben.editor.set_now(T0 / 1000 + 1);
+    let places = ben.editor.held_places();
+    assert_eq!(places, vec![HeldPlace { participant: 1, kind: HeldKind::Comment, page: 0, rect: Some(rect) }]);
+    assert!(ann.editor.held_places().is_empty(), "a person's own holds are not marked for them");
+}

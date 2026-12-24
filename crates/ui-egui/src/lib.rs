@@ -40,6 +40,7 @@ macro_rules! tl_ctx {
 }
 pub mod canvas;
 mod chrome;
+pub mod live;
 pub use combine_ui::{CombineView, Lock as CombineLock, SortKey};
 mod commands;
 pub mod control;
@@ -573,6 +574,17 @@ pub struct PdfCraftApp {
     screen_mode_before_full_screen: craft::ui::shell::ScreenMode,
     /// Saves documents through a connected embedding page instead of the browser picker.
     pub host_save: Option<HostSaveFn>,
+    /// The live room while the document is edited together: edits, Undo and Redo go through it,
+    /// and nothing is saved here (the room keeps the file).
+    pub live: Option<Box<dyn crate::live::LiveLink>>,
+    /// The clock typing is paced by, in milliseconds, for tests; None reads the real one.
+    pub live_now_override: Option<u64>,
+    pub(crate) live_typing: crate::live::WaitingTyping,
+    pub(crate) live_presence: Option<String>,
+    /// What the room said when it refused the last edit, shown as it is.
+    pub(crate) live_refused: Option<String>,
+    /// The room's document shown, and its base count ([crate::live::LiveLink::document]).
+    pub(crate) live_doc: Option<(DocId, u64)>,
     /// A hosted page keeps the one document its host gave it: the person can't open another file
     /// or create or close documents (no Open, Open Recent, Close, New or Create, no recent list,
     /// no drops). Tabs derived from the host's document can still appear, but a save only ever
