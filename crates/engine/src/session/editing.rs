@@ -68,7 +68,7 @@ fn drop_stale_measurement_entries(doc: &mut pdfcraft_cos::Document, cx: &mut Edi
 }
 
 /// Discard callback effects if PDF commit fails after any code entered the retained realm.
-fn discard_edit_callbacks(cx: &EditCtx) {
+pub(super) fn discard_edit_callbacks(cx: &EditCtx) {
     if let Some(runner) = cx.js.as_ref()
         && runner.callbacks_touched_realm
         && let Ok(mut runtime) = runner.runtime.lock()
@@ -136,6 +136,18 @@ fn sync_script_history(doc: &Document, previous: &pdfcraft_cos::Document, restor
 /// An edit between [`Session::begin_edit`] and [`Session::finish_edit`]: the copy of the
 /// document it runs on (`next`) and its context. Send, so an XFA button click can run on a
 /// worker while the app goes on drawing and asks the click's questions.
+/// An edit that ran and passed its checks, not yet kept ([`Session::settle_edit`]).
+pub(super) struct Settled {
+    pub(super) edit: Edit,
+    pub(super) next: pdfcraft_cos::Document,
+    pub(super) cx: EditCtx,
+    pub(super) scope: Scope,
+    pub(super) label: Label,
+    pub(super) notices: Vec<EditNotice>,
+    pub(super) exited: Vec<String>,
+    pub(super) xfa_notes: Vec<String>,
+}
+
 pub(crate) struct BegunEdit {
     pub(crate) edit: Edit,
     pub(crate) next: pdfcraft_cos::Document,
@@ -172,7 +184,9 @@ impl Session {
     /// The first part of [`Session::apply`]: check that `edit` may be made, and make the copy of
     /// the document it runs on, with its context. `None`: there is nothing to do.
     pub(crate) fn begin_edit(&mut self, id: DocId, edit: Edit) -> Result<Option<BegunEdit>, EditError> {
-        let now = self.now();
+        // In a live room the date and the names of new comments come from the room.
+        let now = self.live_now(id).or_else(|| self.now());
+        let names = self.live_stamps(id);
         let today = self.today();
         let js_off = self.js_off;
         let highlight = self.field_highlight;
@@ -195,6 +209,7 @@ impl Session {
         let is_xfa = doc.info.xfa.is_some();
         let scope = scope_of(&edit);
         let mut cx = EditCtx::new(now, doc.generation ^ (id.0 << 48));
+        cx.names = names;
         if !js_off {
             cx.xfa = doc.xfa_template.clone();
         }
@@ -240,6 +255,15 @@ impl Session {
         begun: BegunEdit,
         checked: Result<(), EditError>,
     ) -> Result<Option<pdfcraft_edit::text::forms::Preparation>, EditError> {
+        let undo_off = self.live_undo_off(id);
+        let Some(settled) = self.settle_edit(id, begun, checked)? else { return Ok(None) };
+        self.commit_settled(id, settled, undo_off)
+    }
+
+    /// The part of [`Session::finish_edit`] that keeps nothing: the checks, the form's scripts'
+    /// answer and the notices, giving the document the edit would leave. `None`: there is
+    /// nothing to keep (what the scripts said has gone out).
+    pub(super) fn settle_edit(&mut self, id: DocId, begun: BegunEdit, checked: Result<(), EditError>) -> Result<Option<Settled>, EditError> {
         let BegunEdit { edit, mut next, mut cx, mut scope, is_xfa, signed, generation } = begun;
         let doc = self.doc_mut(id)?;
         if doc.generation != generation {
@@ -410,6 +434,16 @@ impl Session {
         if cx.redaction_identification != pdfcraft_redact::Identification::default() {
             notices.push(EditNotice::RedactionIdentification(cx.redaction_identification));
         }
+        Ok(Some(Settled { edit, next, cx, scope, label, notices, exited, xfa_notes }))
+    }
+
+    /// The rest of [`Session::finish_edit`]: keep the settled edit as one undo step (none when
+    /// `undo_off`) and read the view again.
+    fn commit_settled(&mut self, id: DocId, settled: Settled, undo_off: bool) -> Result<Option<pdfcraft_edit::text::forms::Preparation>, EditError> {
+        let Settled { edit, next, cx, scope, label, notices, exited, xfa_notes } = settled;
+        let doc = self.doc_mut(id)?;
+        let reason = doc.read_only_reason.clone().unwrap_or_default();
+        let editor = doc.editor.as_mut().ok_or(EditError::ReadOnly(reason))?;
         let previous = std::mem::replace(&mut editor.cos, next);
         let keys = keys_after(&edit).unwrap_or_else(|| editor.keys.clone());
         let previous_keys = std::mem::replace(&mut editor.keys, keys);
@@ -437,6 +471,10 @@ impl Session {
             return Err(e);
         }
         doc.dirty = true;
+        // In a live room no snapshot is kept: undoing it would take back other people's work.
+        if undo_off && let Some(editor) = doc.editor.as_mut() {
+            editor.undo.clear();
+        }
         if let Ok(mut runtime) = doc.js_runtime.lock() {
             runtime.sync_field_ids(doc.form.iter().map(|f| crate::js::field_object_id(f.obj)));
         }
@@ -565,7 +603,7 @@ impl Session {
     /// keep the renderer; other scopes also replace it.
     /// Comment and form edits skip the full re-inspection (seconds on very large files): the
     /// comment list and field values are re-read from the object graph instead.
-    fn refresh_scoped(doc: &mut Document, scope: Scope) -> Result<(), EditError> {
+    pub(super) fn refresh_scoped(doc: &mut Document, scope: Scope) -> Result<(), EditError> {
         if scope == Scope::Full || doc.info.encrypted != doc.editor.as_ref().is_some_and(|e| e.cos.output_handler().is_some()) {
             return Self::refresh(doc);
         }
@@ -776,6 +814,7 @@ impl Session {
     fn refresh_with_indexes(doc: &mut Document, invalidate_markers: bool, invalidate_links: bool, renumbered: bool) -> Result<(), EditError> {
         #[cfg(test)]
         crate::record_full_refresh();
+        crate::live_hooks::note_full_refresh();
         // A full refresh may follow structural or annotation changes: cached appearances
         // may be stale, so they are rebuilt below.
         if let Some(editor) = doc.editor.as_mut() {
@@ -898,7 +937,7 @@ fn carry_renumbered_layer_choices(old: &[pdfcraft_render::Layer], new: &mut [pdf
 
 /// Hand on what an edit's XFA scripts showed or asked for (`out`), and when one of them ran away,
 /// turn the form's scripts off and say so.
-fn take_xfa_output(doc: &mut Document, out: js::JsOutput, ran_away: bool) {
+pub(super) fn take_xfa_output(doc: &mut Document, out: js::JsOutput, ran_away: bool) {
     doc.js_output.append(out);
     if ran_away {
         doc.xfa_template = None;

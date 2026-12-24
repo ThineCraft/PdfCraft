@@ -355,6 +355,7 @@ impl Session {
 
     pub fn close(&mut self, id: DocId) {
         self.docs.retain(|d| d.id != id);
+        self.live.remove(&id);
     }
 
     pub fn get(&self, id: DocId) -> Option<&Document> {

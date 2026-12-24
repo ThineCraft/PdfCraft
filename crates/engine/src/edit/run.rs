@@ -303,6 +303,8 @@ pub(crate) struct EditCtx {
     pub(crate) today: (i64, u32, u32),
     pub(crate) seed: u64,
     pub(crate) count: u64,
+    /// In a live room, where the names of new annotations come from (else `seed` and `count`).
+    pub(crate) names: Option<crate::live_hooks::SharedStamps>,
     /// Platform CSPRNG (`getrandom::fill`). Tests replace it so Protect can fail closed.
     pub(crate) rng: fn(&mut [u8]) -> Result<(), getrandom::Error>,
     /// Fields the edit renamed to keep imported names separate (old → new), for the repair
@@ -372,6 +374,7 @@ impl EditCtx {
             today: (1970, 1, 1),
             seed,
             count: 0,
+            names: None,
             rng: getrandom::fill,
             renamed_fields: Vec::new(),
             redaction_overlays: Vec::new(),
@@ -395,6 +398,12 @@ impl EditCtx {
 
     /// A fresh `/NM`: a random-looking UUID (version 4 layout) from a splitmix64 stream.
     pub(crate) fn meta(&mut self) -> pdfcraft_annot::Meta {
+        // Two people in a live room can edit in the same second: their names come from the room.
+        if let Some(names) = &self.names
+            && let Ok(mut names) = names.lock()
+        {
+            return pdfcraft_annot::Meta { date: self.date.clone(), id: names.annotation_name() };
+        }
         let mut next = || {
             self.count += 1;
             let mut z = self.seed.wrapping_add(self.count.wrapping_mul(0x9E37_79B9_7F4A_7C15));

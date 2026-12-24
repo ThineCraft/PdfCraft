@@ -36,6 +36,10 @@ pub mod field_table;
 mod fill_sign;
 pub mod find_replace;
 mod history;
+mod live_hooks;
+#[cfg(debug_assertions)]
+pub use live_hooks::full_refreshes;
+pub use live_hooks::{ChangedObjects, RefreshScope, Stamp, StampSource};
 mod image_alpha;
 pub mod js;
 mod layers;
