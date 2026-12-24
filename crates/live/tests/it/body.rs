@@ -16,7 +16,14 @@ fn every_object_round_trips() {
             let body = encode(&object, &ids).unwrap_or_else(|e| panic!("{name} {reference}: {e}"));
             media.keep(&object);
             let back = decode(&body, &ids, &media).unwrap_or_else(|e| panic!("{name} {reference}: {e}"));
-            assert_eq!(back, *object, "{name} {reference}");
+            // The same object as the file has it: a whole real is written as an integer, and
+            // /Length is the data's.
+            let written = |o: &Object| {
+                let mut out = Vec::new();
+                pdfcraft_cos::serialize(o, &mut out);
+                out
+            };
+            assert_eq!(written(&back), written(&object), "{name} {reference}");
             let again = encode(&back, &ids).unwrap();
             assert_eq!(serde_json::to_string(&again).unwrap(), serde_json::to_string(&body).unwrap(), "{name} {reference}: one canonical form");
             count += 1;

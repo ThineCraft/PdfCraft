@@ -6,6 +6,7 @@
 
 pub mod apply;
 pub mod body;
+pub mod checkpoint;
 pub mod diff;
 pub mod editor;
 pub mod entry;

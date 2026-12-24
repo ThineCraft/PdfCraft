@@ -1,0 +1,249 @@
+//! Checkpoints: the same bytes from every editor for the same agreed state, and a file that
+//! opens with every change in it.
+
+use std::sync::Arc;
+
+use collab_core::ids::Seq;
+use collab_live::client::{Effect, EntryView, LiveEditor, Stamp as RoomStamp};
+use pdfcraft_cos::Document;
+use pdfcraft_engine::{Edit, NewAnnotation, OverlayLook, Session, Shape, SignOptions, SignatureStatus, Style};
+use pdfcraft_live::checkpoint::{CheckpointOut, MAX_SESSION_DATA, fingerprint, write_checkpoint};
+use pdfcraft_live::editor::PdfLiveEditor;
+use pdfcraft_sign::{Certificate, DigitalId, Name, PrivateKey, Time};
+use protocol::live::ParticipantNo;
+
+use crate::support::{corpus, note};
+
+const CLOCK: i64 = 1_700_000_000;
+
+fn editor(bytes: &Arc<Vec<u8>>, participant: u32) -> PdfLiveEditor {
+    let mut editor = PdfLiveEditor::open(Session::new().with_clock(|| CLOCK), "room.pdf", bytes.clone(), "doc").unwrap();
+    editor.set_participant(ParticipantNo(participant));
+    editor.set_now(1_800_000_000);
+    editor
+}
+
+/// Entries in order; each editor applies them all, its own included.
+#[derive(Default)]
+struct Log(Vec<(u32, String)>);
+
+impl Log {
+    fn apply_from(&self, from: usize, editor: &mut PdfLiveEditor, me: u32) {
+        for (i, (participant, payload)) in self.0.iter().enumerate().skip(from) {
+            let view = EntryView {
+                seq: Some(Seq(i as u64 + 1)),
+                participant: ParticipantNo(*participant),
+                own: *participant == me,
+                stamp: Some(RoomStamp { at_ms: 1_800_000_000_000 + i as i64 * 60_000, seed: 3 }),
+                payload,
+                rank: Some(*participant),
+                seen: Seq(i as u64),
+            };
+            let outcome = editor.apply(&view).expect("no editor stops");
+
+            assert!(matches!(outcome.effect, Effect::Applied | Effect::NoEffect { .. }));
+        }
+    }
+}
+
+/// The checkpoint at the end of log, stamped like its last entry.
+fn checkpoint(editor: &PdfLiveEditor, log: &Log, full: bool) -> CheckpointOut {
+    let at = log.0.len() as u64;
+    let stamp = RoomStamp { at_ms: 1_800_000_000_000 + at.saturating_sub(1) as i64 * 60_000, seed: 3 };
+    write_checkpoint(&editor.snapshot(), Seq(at), stamp, full).unwrap()
+}
+
+fn blank(pages: usize) -> Arc<Vec<u8>> {
+    Session::new().with_clock(|| CLOCK).create_blank(612.0, 792.0, pages).unwrap()
+}
+
+fn note_index(editor: &PdfLiveEditor, page: usize, n: usize) -> Option<usize> {
+    let doc = editor.session().get(editor.doc()).unwrap();
+    doc.info.annotations.iter().filter(|a| a.page == page && a.subtype == "Text").nth(n).map(|a| a.index)
+}
+
+fn notes(editor: &PdfLiveEditor) -> Vec<(usize, Option<String>)> {
+    let doc = editor.session().get(editor.doc()).unwrap();
+    doc.info.annotations.iter().filter(|a| a.subtype == "Text").map(|a| (a.page, a.contents.clone())).collect()
+}
+
+/// `count` changes by Ann (1) and Ben (2) in turn, each applied by both at once; one of them
+/// attaches a 100 KiB file, whose data travels as live media.
+fn shared_history(base: &Arc<Vec<u8>>, count: usize) -> (PdfLiveEditor, PdfLiveEditor, Log) {
+    let (mut ann, mut ben) = (editor(base, 1), editor(base, 2));
+    let mut log = Log::default();
+    let mut seed = 7u64;
+    let mut next = |n: usize| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        ((seed >> 33) as usize) % n.max(1)
+    };
+    for step in 0..count {
+        let (me, author) = if step % 2 == 0 { (1, &mut ann) } else { (2, &mut ben) };
+        let page = next(3);
+        let edit = if step == count / 2 {
+            // Incompressible, so the file grows by all of it.
+            let mut x = 0x9E37_79B9_7F4A_7C15u64;
+            let bytes: Vec<u8> = (0..100 * 1024)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    (x >> 24) as u8
+                })
+                .collect();
+            Edit::AddAttachment { name: "photo.bin".into(), bytes, description: None, mime: None }
+        } else {
+            match (next(4), note_index(author, page, 0)) {
+                (1, Some(index)) => Edit::SetAnnotationContents { page, index, text: format!("Text {step}") },
+                (2, Some(index)) => Edit::MoveAnnotation { page, index, dx: 3.0, dy: 2.0 },
+                (3, Some(index)) => Edit::DeleteAnnotation { page, index },
+                _ => note(page, &format!("Note {step}")),
+            }
+        };
+        let prepared = author.prepare(edit).unwrap();
+        // The author uploads the media; everyone fetches it before applying.
+        let media: Vec<([u8; 32], Vec<u8>)> = prepared.media.iter().map(|h| (*h, author.media.0[h].clone())).collect();
+        for (hash, bytes) in media {
+            ann.media.0.insert(hash, bytes.clone());
+            ben.media.0.insert(hash, bytes);
+        }
+        log.0.push((me, prepared.payload));
+        log.apply_from(step, &mut ann, 1);
+        log.apply_from(step, &mut ben, 2);
+    }
+    (ann, ben, log)
+}
+
+#[test]
+fn checkpoints_are_byte_identical() {
+    let (ann, ben, log) = shared_history(&blank(3), 200);
+    let (a, b) = (checkpoint(&ann, &log, false), checkpoint(&ben, &log, false));
+
+    assert_eq!(a.sha256, b.sha256, "the same file from every editor");
+    assert_eq!(a.session_sha256, b.session_sha256);
+    assert_eq!(a.bytes, b.bytes);
+    assert!(a.bytes.len() > 100 * 1024, "the attachment's data is in the file");
+}
+
+#[test]
+fn checkpoint_reopens_with_every_change() {
+    let (mut ann, _, mut log) = shared_history(&blank(3), 40);
+    let checkpoint = checkpoint(&ann, &log, false);
+    let mut late = PdfLiveEditor::open_checkpoint(
+        Session::new().with_clock(|| CLOCK),
+        "room.pdf",
+        Arc::new(checkpoint.bytes.clone()),
+        &checkpoint.session_data,
+        "doc",
+    )
+    .unwrap();
+    late.set_participant(ParticipantNo(3));
+    assert_eq!(notes(&late), notes(&ann));
+
+    assert_eq!(fingerprint(&late.snapshot()), fingerprint(&ann.snapshot()), "the reopened state agrees");
+    // A change after the checkpoint applies alike to an editor that never reloaded.
+    let edit = note(2, "After the checkpoint");
+    let from = log.0.len();
+    log.0.push((1, ann.prepare(edit).unwrap().payload));
+    log.apply_from(from, &mut ann, 1);
+    log.apply_from(from, &mut late, 3);
+    assert_eq!(notes(&late), notes(&ann));
+    assert_eq!(fingerprint(&late.snapshot()), fingerprint(&ann.snapshot()));
+}
+
+fn signed_blank() -> Arc<Vec<u8>> {
+    let key = PrivateKey::generate_p256().unwrap();
+    let name = Name::build("Live tester", "", "", "", "");
+    let from = Time { year: 2026, month: 1, day: 1, hour: 0, minute: 0, second: 0 };
+    let certificate = Certificate::self_signed(&name, &key, from, 1, &[1]).unwrap();
+    let id = DigitalId { key, certificate, chain: Vec::new(), friendly_name: None };
+    let mut session = Session::new().with_clock(|| CLOCK);
+    let doc = session.open_new("signed.pdf", blank(1)).unwrap();
+    session.sign(doc, &id, SignOptions::default()).unwrap()
+}
+
+#[test]
+fn checkpoint_keeps_signature_valid() {
+    let base = signed_blank();
+    let mut ann = editor(&base, 1);
+    let mut log = Log::default();
+    log.0.push((1, ann.prepare(note(0, "A comment after signing")).unwrap().payload));
+    log.apply_from(0, &mut ann, 1);
+    let checkpoint = checkpoint(&ann, &log, false);
+    assert!(checkpoint.bytes.starts_with(&base), "the signed revision is kept byte for byte");
+    let mut session = Session::new().with_clock(|| CLOCK);
+    let doc = session.open_new("checkpoint.pdf", Arc::new(checkpoint.bytes)).unwrap();
+    let signatures = &session.get(doc).unwrap().signatures;
+    assert_eq!(signatures.len(), 1);
+    assert_ne!(signatures[0].status, SignatureStatus::Invalid, "a comment after signing is allowed");
+}
+
+/// Every stream of `bytes`, decoded, joined.
+fn all_text(bytes: &[u8]) -> Vec<u8> {
+    let doc = Document::open(Arc::new(bytes.to_vec())).unwrap();
+    let mut out = bytes.to_vec();
+    for num in doc.object_numbers() {
+        if let Ok(object) = doc.try_get(num)
+            && let pdfcraft_cos::Object::Stream(stream) = &*object
+            && let Ok(data) = stream.decoded()
+        {
+            out.extend_from_slice(&data);
+        }
+    }
+    out
+}
+
+#[test]
+fn redaction_checkpoint_removes_text() {
+    let base = Session::new().with_clock(|| CLOCK).create_from_text("Minutes", "The secret word is pelican. Nothing else.").unwrap();
+    assert!(all_text(&base).windows(7).any(|w| w == b"pelican"), "the base holds the word");
+    let mut ann = editor(&base, 1);
+    let mut log = Log::default();
+    let shape = Shape::Redact { quads: vec![[0.0, 792.0, 612.0, 792.0, 0.0, 0.0, 612.0, 0.0]], overlay: String::new(), look: OverlayLook::default() };
+    let style = Style::default_for(&shape);
+    let mark = Edit::AddAnnotation(NewAnnotation { page: 0, style, shape, contents: String::new(), author: "Ann".into() });
+    log.0.push((1, ann.prepare(mark).unwrap().payload));
+    log.apply_from(0, &mut ann, 1);
+    log.0.push((1, ann.prepare(Edit::ApplyRedactions { pages: None }).unwrap().payload));
+    log.apply_from(1, &mut ann, 1);
+    let checkpoint = checkpoint(&ann, &log, false);
+    assert!(!all_text(&checkpoint.bytes).windows(7).any(|w| w == b"pelican"), "the redacted word is gone from every stream");
+    // The rewrite renumbered the file; the identities follow the objects.
+    let late = PdfLiveEditor::open_checkpoint(
+        Session::new().with_clock(|| CLOCK),
+        "room.pdf",
+        Arc::new(checkpoint.bytes.clone()),
+        &checkpoint.session_data,
+        "doc",
+    )
+    .unwrap();
+
+    assert_eq!(fingerprint(&late.snapshot()), fingerprint(&ann.snapshot()), "the rewritten state agrees");
+    let again = write_checkpoint(&late.snapshot(), Seq(log.0.len() as u64 + 1), RoomStamp { at_ms: 1_900_000_000_000, seed: 3 }, false).unwrap();
+    assert!(again.bytes.starts_with(&checkpoint.bytes), "later checkpoints are written over the rewrite");
+}
+
+#[test]
+fn session_data_under_8_mib_for_corpus() {
+    assert_eq!(MAX_SESSION_DATA, 8 * 1024 * 1024);
+    for (name, bytes) in corpus() {
+        let mut ann = editor(&bytes, 1);
+        let mut log = Log::default();
+        for i in 0..5 {
+            log.0.push((1, ann.prepare(note(0, &format!("Note {i}"))).unwrap().payload));
+            log.apply_from(i, &mut ann, 1);
+        }
+        let checkpoint = checkpoint(&ann, &log, false);
+        assert!(checkpoint.session_data.len() < MAX_SESSION_DATA, "{name}: {} bytes", checkpoint.session_data.len());
+    }
+}
+
+#[test]
+fn fingerprint_matches_across_editors() {
+    let (mut ann, ben, mut log) = shared_history(&blank(3), 30);
+    assert_eq!(fingerprint(&ann.snapshot()), fingerprint(&ben.snapshot()));
+    let from = log.0.len();
+    log.0.push((1, ann.prepare(note(0, "Only Ann applies this")).unwrap().payload));
+    log.apply_from(from, &mut ann, 1);
+    assert_ne!(fingerprint(&ann.snapshot()), fingerprint(&ben.snapshot()), "a different state fingerprints differently");
+}

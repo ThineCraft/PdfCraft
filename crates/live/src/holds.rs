@@ -72,7 +72,7 @@ pub enum Verdict {
 /// The holds in force.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Holds {
-    held: BTreeMap<Target, Holder>,
+    pub(crate) held: BTreeMap<Target, Holder>,
 }
 
 impl Holds {

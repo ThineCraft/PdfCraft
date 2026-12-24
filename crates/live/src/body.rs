@@ -213,6 +213,10 @@ fn encode_at(object: &Object, ids: &IdTable, depth: usize) -> Result<Body, BodyE
         Object::Null => Body::Null,
         Object::Bool(b) => Body::Bool(*b),
         Object::Int(i) => Body::Int(*i),
+        // As the writer prints it, so a body reads the same before and after a save: a whole
+        // number within the integer range is an integer, and what is not finite is 0.
+        Object::Real(r) if !r.is_finite() => Body::Int(0),
+        Object::Real(r) if r.fract() == 0.0 && r.abs() <= f64::from(i32::MAX) => Body::Int(i64::from(*r as i32)),
         Object::Real(r) => Body::Real(format!("{:016x}", r.to_bits())),
         Object::String(s) if s.hex => Body::Hex(Text(s.bytes.clone())),
         Object::String(s) => Body::Str(Text(s.bytes.clone())),
@@ -226,7 +230,10 @@ fn encode_at(object: &Object, ids: &IdTable, depth: usize) -> Result<Body, BodyE
             } else {
                 Data::Inline(base64::engine::general_purpose::STANDARD.encode(raw))
             };
-            Body::Stream { dict: encode_dict(&stream.dict, ids, depth)?, data }
+            // The writer sets /Length from the data.
+            let mut dict = stream.dict.clone();
+            dict.remove(b"Length");
+            Body::Stream { dict: encode_dict(&dict, ids, depth)?, data }
         }
         Object::Ref(reference) => Body::Ref(ids.id_of(*reference).ok_or(BodyError::UnknownObject(reference.num))?),
     })

@@ -16,8 +16,8 @@ use crate::lists;
 /// Which change last made each object what it is, and the objects removed since the base.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Versions {
-    of: BTreeMap<LiveId, Version>,
-    removed: BTreeSet<LiveId>,
+    pub(crate) of: BTreeMap<LiveId, Version>,
+    pub(crate) removed: BTreeSet<LiveId>,
 }
 
 impl Versions {

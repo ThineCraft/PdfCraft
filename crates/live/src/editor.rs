@@ -114,11 +114,15 @@ impl std::fmt::Debug for LiveNotice {
 /// A copy of what is shown, to go back to.
 #[derive(Clone)]
 pub struct Snapshot {
-    objects: Option<Document>,
-    ids: IdTable,
-    versions: Versions,
-    holds: Holds,
-    log_ms: i64,
+    pub(crate) objects: Option<Document>,
+    pub(crate) ids: IdTable,
+    pub(crate) versions: Versions,
+    pub(crate) holds: Holds,
+    pub(crate) log_ms: i64,
+    /// The file checkpoints are written over: the room's base, or the last full rewrite.
+    pub(crate) base: Arc<Vec<u8>>,
+    /// A change since `base` applied redactions, so the next checkpoint rewrites the file.
+    pub(crate) redacted: bool,
 }
 
 /// PdfCraft's live editor: one document, its identities and versions.
@@ -140,15 +144,40 @@ pub struct PdfLiveEditor {
     /// is judged at.
     log_ms: i64,
     notices: Vec<LiveNotice>,
+    base: Arc<Vec<u8>>,
+    redacted: bool,
 }
+
+/// The label of the one change whose checkpoint must rewrite the file.
+const APPLY_REDACTIONS: &str = "Apply redactions";
 
 impl PdfLiveEditor {
     /// The room's base PDF, opened in `session` as `name`. `document` names the room's document in
     /// comment names.
-    pub fn open(mut session: Session, name: &str, bytes: Arc<Vec<u8>>, document: &str) -> Result<Self, EditError> {
+    pub fn open(session: Session, name: &str, bytes: Arc<Vec<u8>>, document: &str) -> Result<Self, EditError> {
+        Self::open_with(session, name, bytes.clone(), document, |objects| {
+            let ids = objects.map(IdTable::from_base).unwrap_or_default();
+            Ok(Restored { ids, versions: Versions::default(), holds: Holds::default(), log_ms: 0, base: bytes })
+        })
+    }
+
+    /// A checkpoint the room stored, with the session data written beside it
+    /// ([`crate::checkpoint::write_checkpoint`]).
+    pub fn open_checkpoint(session: Session, name: &str, bytes: Arc<Vec<u8>>, session_data: &[u8], document: &str) -> Result<Self, EditError> {
+        let restored = crate::checkpoint::read_session_data(&bytes, session_data).map_err(|e| EditError::Invalid(e.to_string()))?;
+        Self::open_with(session, name, bytes, document, |_| Ok(restored))
+    }
+
+    fn open_with(
+        mut session: Session,
+        name: &str,
+        bytes: Arc<Vec<u8>>,
+        document: &str,
+        state: impl FnOnce(Option<&Document>) -> Result<Restored, EditError>,
+    ) -> Result<Self, EditError> {
         let doc = session.open_new(name, bytes).map_err(|e| EditError::Invalid(e.to_string()))?;
         let objects = session.live_snapshot(doc);
-        let ids = objects.as_ref().map(IdTable::from_base).unwrap_or_default();
+        let Restored { ids, versions, holds, log_ms, base } = state(objects.as_ref())?;
         let clock = Arc::new(Mutex::new(Clock { document: document.to_owned(), now: 0, maker: None }));
         session.set_stamp_source(doc, Box::new(LiveStamps(clock.clone())));
         session.set_live_undo(doc, true);
@@ -157,17 +186,19 @@ impl PdfLiveEditor {
             session,
             doc,
             ids,
-            versions: Versions::default(),
+            versions,
             clock,
             maker: None,
             next_action: 0,
             read_only,
             media: MediaStore::default(),
-            holds: Holds::default(),
+            holds,
             participant: None,
             rank: None,
-            log_ms: 0,
+            log_ms,
             notices: Vec::new(),
+            base,
+            redacted: false,
         })
     }
 
@@ -296,6 +327,8 @@ impl LiveEditor for PdfLiveEditor {
             versions: self.versions.clone(),
             holds: self.holds.clone(),
             log_ms: self.log_ms,
+            base: self.base.clone(),
+            redacted: self.redacted,
         }
     }
 
@@ -308,6 +341,8 @@ impl LiveEditor for PdfLiveEditor {
         self.versions = snapshot.versions.clone();
         self.holds = snapshot.holds.clone();
         self.log_ms = snapshot.log_ms;
+        self.base = snapshot.base.clone();
+        self.redacted = snapshot.redacted;
     }
 
     fn apply(&mut self, entry: &EntryView<'_>) -> Result<Outcome, Crash> {
@@ -385,7 +420,9 @@ impl LiveEditor for PdfLiveEditor {
 impl PdfLiveEditor {
     fn apply_with(&mut self, change: &Change, sender: &Sender, check_versions: bool) -> Result<(), Refusal> {
         let version = Version(sender.participant.0, change.action);
-        apply_change(&mut self.session, self.doc, &mut self.ids, &mut self.versions, &self.media, change, version, check_versions)
+        apply_change(&mut self.session, self.doc, &mut self.ids, &mut self.versions, &self.media, change, version, check_versions)?;
+        self.redacted |= change.label == APPLY_REDACTIONS;
+        Ok(())
     }
 
     fn refusal(&self, refusal: Refusal, read_stamp: bool) -> Result<Outcome, Crash> {
@@ -431,4 +468,13 @@ fn no_changes_certified(objects: &Document, catalog: Option<&pdfcraft_cos::Dict>
         // P defaults to 2 when the parameters leave it out.
         dict.get(b"TransformParams").and_then(resolve).and_then(|p| p.as_dict().and_then(|d| d.int(b"P"))) == Some(1)
     })
+}
+
+/// What an editor starts from besides the file: identities, versions and holds.
+pub(crate) struct Restored {
+    pub(crate) ids: IdTable,
+    pub(crate) versions: Versions,
+    pub(crate) holds: Holds,
+    pub(crate) log_ms: i64,
+    pub(crate) base: Arc<Vec<u8>>,
 }

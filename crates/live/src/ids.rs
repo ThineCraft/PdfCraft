@@ -39,7 +39,7 @@ pub enum IdError {
 /// map keys are strings.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Stored {
+pub(crate) struct Stored {
     base_end: u32,
     generations: Vec<(u32, u16)>,
     added: Vec<(LiveId, u32)>,
@@ -65,12 +65,30 @@ impl IdTable {
 
     /// The reference this editor's copy has for `id`.
     pub fn num_of(&self, id: LiveId) -> Option<ObjRef> {
+        if let Some(&num) = self.added.get(&id) {
+            return Some(ObjRef::new(num, 0));
+        }
         if id.0 == 0 {
             let num = id.1;
             return (num < self.base_end && !self.numbers.contains_key(&num))
                 .then(|| ObjRef::new(num, self.generations.get(&num).copied().unwrap_or(0)));
         }
-        self.added.get(&id).map(|&num| ObjRef::new(num, 0))
+        None
+    }
+
+    /// The identities after a full rewrite renumbered the file: `moved` gives each object's new
+    /// number by its old one. Every identity is then held by number, base ones included; an
+    /// object the rewrite left out has no number any more.
+    pub fn renumbered(&self, moved: &BTreeMap<u32, u32>) -> Self {
+        let mut table = Self::default();
+        for (&old, &new) in moved {
+            let generation = self.generations.get(&old).copied().unwrap_or(0);
+            if let Some(id) = self.id_of(ObjRef::new(old, generation)) {
+                table.added.insert(id, new);
+                table.numbers.insert(new, id);
+            }
+        }
+        table
     }
 
     /// Give the added object `id` the number `next_number` (the engine's next free one), as its
@@ -86,18 +104,25 @@ impl IdTable {
 
     /// The identities added since the base, for a checkpoint's session data.
     pub fn to_session_data(&self) -> Vec<u8> {
-        let stored = Stored {
-            base_end: self.base_end,
-            generations: self.generations.iter().map(|(n, g)| (*n, *g)).collect(),
-            added: self.added.iter().map(|(id, n)| (*id, *n)).collect(),
-        };
         // Integers and lists only: serialising cannot fail.
-        serde_json::to_vec(&stored).unwrap_or_default()
+        serde_json::to_vec(&self.stored()).unwrap_or_default()
     }
 
     /// Identity data written by [`Self::to_session_data`], checked.
     pub fn from_session_data(data: &[u8]) -> Result<Self, IdError> {
         let stored: Stored = serde_json::from_slice(data).map_err(|_| IdError::Malformed)?;
+        Self::from_stored(stored)
+    }
+
+    pub(crate) fn stored(&self) -> Stored {
+        Stored {
+            base_end: self.base_end,
+            generations: self.generations.iter().map(|(n, g)| (*n, *g)).collect(),
+            added: self.added.iter().map(|(id, n)| (*id, *n)).collect(),
+        }
+    }
+
+    pub(crate) fn from_stored(stored: Stored) -> Result<Self, IdError> {
         let mut table = Self { base_end: stored.base_end, ..Self::default() };
         for (num, generation) in stored.generations {
             if num >= table.base_end || generation == 0 || table.generations.insert(num, generation).is_some() {
@@ -105,8 +130,8 @@ impl IdTable {
             }
         }
         for (id, num) in stored.added {
-            if id.0 == 0 {
-                return Err(IdError::Invalid("an added object has a base identity"));
+            if id.0 == 0 && id.1 < table.base_end {
+                return Err(IdError::Invalid("a base object is given a number of its own"));
             }
             if table.added.insert(id, num).is_some() || table.numbers.insert(num, id).is_some() {
                 return Err(IdError::Invalid("an identity or number is given twice"));
