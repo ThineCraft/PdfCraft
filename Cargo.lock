@@ -1205,7 +1205,7 @@ dependencies = [
 [[package]]
 name = "collab-core"
 version = "0.1.0"
-source = "git+https://github.com/ThineCraft/ShareCraft?rev=072ed58524fd263eba0ade762f761416254fc59d#072ed58524fd263eba0ade762f761416254fc59d"
+source = "git+https://github.com/ThineCraft/ShareCraft?rev=4fee0cc20e76571be697dc1eaa6201376e42d2f7#4fee0cc20e76571be697dc1eaa6201376e42d2f7"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -1215,7 +1215,7 @@ dependencies = [
 [[package]]
 name = "collab-live"
 version = "0.1.0"
-source = "git+https://github.com/ThineCraft/ShareCraft?rev=072ed58524fd263eba0ade762f761416254fc59d#072ed58524fd263eba0ade762f761416254fc59d"
+source = "git+https://github.com/ThineCraft/ShareCraft?rev=4fee0cc20e76571be697dc1eaa6201376e42d2f7#4fee0cc20e76571be697dc1eaa6201376e42d2f7"
 dependencies = [
  "collab-core",
  "protocol",
@@ -5182,6 +5182,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "11d3d7f243d5c5a8b9bb5d6dd2b1602c0cb0b9db1621bafc7ed66e35ff9fe092"
 
 [[package]]
+name = "live-seat"
+version = "0.1.0"
+source = "git+https://github.com/ThineCraft/ShareCraft?rev=4fee0cc20e76571be697dc1eaa6201376e42d2f7#4fee0cc20e76571be697dc1eaa6201376e42d2f7"
+dependencies = [
+ "collab-core",
+ "collab-live",
+ "log",
+ "protocol",
+ "serde_json",
+]
+
+[[package]]
 name = "lock_api"
 version = "0.4.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6507,6 +6519,7 @@ dependencies = [
  "base64 0.23.1",
  "collab-core",
  "collab-live",
+ "live-seat",
  "pdfcraft-annot",
  "pdfcraft-cos",
  "pdfcraft-engine",
@@ -6809,6 +6822,10 @@ dependencies = [
  "eframe",
  "egui",
  "js-sys",
+ "live-seat",
+ "log",
+ "pdfcraft-engine",
+ "pdfcraft-live",
  "pdfcraft-ui-egui",
  "serde_json",
  "wasm-bindgen-futures",
@@ -7321,7 +7338,7 @@ dependencies = [
 [[package]]
 name = "protocol"
 version = "0.1.0"
-source = "git+https://github.com/ThineCraft/ShareCraft?rev=072ed58524fd263eba0ade762f761416254fc59d#072ed58524fd263eba0ade762f761416254fc59d"
+source = "git+https://github.com/ThineCraft/ShareCraft?rev=4fee0cc20e76571be697dc1eaa6201376e42d2f7#4fee0cc20e76571be697dc1eaa6201376e42d2f7"
 dependencies = [
  "collab-core",
  "serde",
@@ -11226,4 +11243,10 @@ name = "krilla"
 version = "0.8.2"
 source = "git+https://github.com/storytold/craft-libs?rev=9888a585552d872ec94734daf064f96a0a25c41e#9888a585552d872ec94734daf064f96a0a25c41e"
 
+[[patch.unused]]
+name = "solidcore"
+version = "1.0.1"
 
+[[patch.unused]]
+name = "solidcore-record"
+version = "0.1.0"
