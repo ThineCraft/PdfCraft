@@ -1203,6 +1203,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "collab-core"
+version = "0.1.0"
+source = "git+https://github.com/ThineCraft/ShareCraft?rev=072ed58524fd263eba0ade762f761416254fc59d#072ed58524fd263eba0ade762f761416254fc59d"
+dependencies = [
+ "serde",
+ "thiserror 2.0.21",
+ "uuid",
+]
+
+[[package]]
+name = "collab-live"
+version = "0.1.0"
+source = "git+https://github.com/ThineCraft/ShareCraft?rev=072ed58524fd263eba0ade762f761416254fc59d#072ed58524fd263eba0ade762f761416254fc59d"
+dependencies = [
+ "collab-core",
+ "protocol",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "uuid",
+]
+
+[[package]]
 name = "color"
 version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6478,6 +6501,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "pdfcraft-live"
+version = "0.23.1"
+dependencies = [
+ "base64 0.23.1",
+ "collab-core",
+ "collab-live",
+ "pdfcraft-annot",
+ "pdfcraft-cos",
+ "pdfcraft-engine",
+ "pdfcraft-testkit",
+ "protocol",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "pdfcraft-measure"
 version = "0.23.1"
 dependencies = [
@@ -7274,6 +7315,16 @@ dependencies = [
  "rusty-fork",
  "tempfile",
  "unarray",
+]
+
+[[package]]
+name = "protocol"
+version = "0.1.0"
+source = "git+https://github.com/ThineCraft/ShareCraft?rev=072ed58524fd263eba0ade762f761416254fc59d#072ed58524fd263eba0ade762f761416254fc59d"
+dependencies = [
+ "collab-core",
+ "serde",
+ "uuid",
 ]
 
 [[package]]
@@ -9599,13 +9650,24 @@ checksum = "b6c140620e7ffbb22c2dee59cafe6084a59b5ffc27a8859a5f0d494b5d52b6be"
 
 [[package]]
 name = "uuid"
-version = "1.26.1"
+version = "1.30.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2ef6dac1e96601b4fb3acccccff2139741fcb757cb9a36089bf5be91cfb285ce"
+checksum = "22fba122fa19a06b197404c06a270ca3f71336b6be37e3caacbb1f8060bd844b"
 dependencies = [
+ "getrandom 0.4.3",
  "js-sys",
  "serde_core",
+ "uuid-rng-internal",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "uuid-rng-internal"
+version = "1.30.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d90d96a7f8195eef73b28dbfe2934da0b4c8b605407bf8c6abd58d7e00ed68cb"
+dependencies = [
+ "getrandom 0.4.3",
 ]
 
 [[package]]
@@ -11162,3 +11224,5 @@ source = "git+https://github.com/storytold/egui.git?rev=f5025284445ea19c35f746d9
 name = "krilla"
 version = "0.8.2"
 source = "git+https://github.com/storytold/craft-libs?rev=9888a585552d872ec94734daf064f96a0a25c41e#9888a585552d872ec94734daf064f96a0a25c41e"
+
+

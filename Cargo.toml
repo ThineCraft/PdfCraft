@@ -95,6 +95,11 @@ pdfcraft-forms = { path = "crates/forms", version = "0.23.1" }
 pdfcraft-xfa = { path = "crates/xfa", version = "0.23.1" }
 pdfcraft-render = { path = "crates/render", version = "0.23.1" }
 pdfcraft-engine = { path = "crates/engine", version = "0.23.1" }
+pdfcraft-live = { path = "crates/live", version = "0.23.1" }
+# ShareCraft's live-room crates (co-authoring in the browser), pinned together at one commit.
+collab-core = { git = "https://github.com/ThineCraft/ShareCraft", rev = "072ed58524fd263eba0ade762f761416254fc59d" }
+collab-live = { git = "https://github.com/ThineCraft/ShareCraft", rev = "072ed58524fd263eba0ade762f761416254fc59d" }
+protocol = { git = "https://github.com/ThineCraft/ShareCraft", rev = "072ed58524fd263eba0ade762f761416254fc59d" }
 pdfcraft-platform = { path = "crates/platform", version = "0.23.1" }
 pdfcraft-ui-egui = { path = "crates/ui-egui", version = "0.23.1" }
 pdfcraft-automation = { path = "crates/automation", version = "0.23.1", default-features = false }
