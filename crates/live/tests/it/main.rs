@@ -5,4 +5,5 @@ mod checkpoint;
 mod editors;
 mod holds;
 mod ids;
+mod personal;
 mod support;

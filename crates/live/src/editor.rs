@@ -6,18 +6,21 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use collab_live::client::{Crash, Effect, EntryView, LiveEditor, Outcome};
 use collab_live::ids::{IdMaker, LiveId};
-use pdfcraft_cos::{Document, Object};
+use pdfcraft_cos::{Document, Object, Stream};
 use pdfcraft_engine::{DocId, Edit, EditError, RefreshScope, Session, Stamp, StampSource};
 use protocol::live::ParticipantNo;
 use thiserror::Error;
 
 use crate::apply::{Refusal, Versions, apply_change, kept_text};
-use crate::body::{INLINE_STREAM_MAX, MediaSource, sha256};
+use crate::body::{INLINE_STREAM_MAX, PLACEHOLDER_KEY, PLACEHOLDER_LEN_KEY, encode, placeholder_of, sha256};
+use crate::calc::calculated;
 use crate::diff::{DiffError, diff};
 use crate::entry::{Entry, EntryError, Target, Version, parse, write};
 use crate::holds::{Holds, Sender, Verdict};
 use crate::ids::{IdTable, comment_name};
+use crate::media::{MAX_MEDIA_BYTES, MediaStore};
 use crate::routes::{Route, route_edit};
+use crate::undo::{Done, Kind, PersonalHistory, Plan, UndoReport};
 
 /// Why a PDF opens read-only in a live room.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,6 +49,33 @@ pub enum PrepareError {
     Diff(#[from] DiffError),
     #[error(transparent)]
     Entry(#[from] EntryError),
+    /// Live media over [`MAX_MEDIA_BYTES`].
+    #[error("Files over 32 MB can't be added while editing together.")]
+    TooLarge,
+}
+
+/// What Undo or Redo found.
+#[derive(Debug)]
+pub enum Undo {
+    /// Nothing of this person's to take back.
+    Nothing,
+    /// Nothing can go back now: someone else holds or changed what the action touched.
+    Refused {
+        left: usize,
+    },
+    Ready {
+        prepared: Prepared,
+        report: UndoReport,
+    },
+}
+
+/// Why arrived media was not used.
+#[derive(Debug, Error)]
+pub enum MediaError {
+    #[error("the media does not match its hash")]
+    Mismatch,
+    #[error(transparent)]
+    Edit(#[from] EditError),
 }
 
 /// A change ready to send: the payload, and the live media its bodies name (D520), to upload
@@ -75,16 +105,6 @@ impl StampSource for LiveStamps {
         let mut clock = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let id = clock.maker.as_mut().and_then(|maker| maker.take(1).ok()).unwrap_or(LiveId(0, 0));
         comment_name(&clock.document, id)
-    }
-}
-
-/// Live media this editor has: what it sent, and what it fetched before applying.
-#[derive(Default)]
-pub struct MediaStore(pub HashMap<[u8; 32], Vec<u8>>);
-
-impl MediaSource for MediaStore {
-    fn media(&self, sha256: &[u8; 32]) -> Option<Vec<u8>> {
-        self.0.get(sha256).cloned()
     }
 }
 
@@ -123,6 +143,8 @@ pub struct Snapshot {
     pub(crate) base: Arc<Vec<u8>>,
     /// A change since `base` applied redactions, so the next checkpoint rewrites the file.
     pub(crate) redacted: bool,
+    /// Live media shown as placeholders: no checkpoint until it arrives.
+    pub(crate) missing: Vec<[u8; 32]>,
 }
 
 /// PdfCraft's live editor: one document, its identities and versions.
@@ -146,6 +168,9 @@ pub struct PdfLiveEditor {
     notices: Vec<LiveNotice>,
     base: Arc<Vec<u8>>,
     redacted: bool,
+    history: PersonalHistory,
+    /// Own actions sent as an Undo or a Redo, by action number.
+    kinds: HashMap<u64, Kind>,
 }
 
 /// The label of the one change whose checkpoint must rewrite the file.
@@ -199,6 +224,8 @@ impl PdfLiveEditor {
             notices: Vec::new(),
             base,
             redacted: false,
+            history: PersonalHistory::default(),
+            kinds: HashMap::new(),
         })
     }
 
@@ -290,6 +317,14 @@ impl PdfLiveEditor {
         if matches!(route, Route::Refused | Route::Local) {
             return Err(PrepareError::NotAvailable);
         }
+        let too_large = match &edit {
+            Edit::AddAttachment { bytes, .. } => bytes.len() > MAX_MEDIA_BYTES,
+            Edit::AddImage { bytes, .. } => bytes.len() > MAX_MEDIA_BYTES,
+            _ => false,
+        };
+        if too_large {
+            return Err(PrepareError::TooLarge);
+        }
         let Some(maker) = self.maker.as_mut() else { return Err(PrepareError::NoPlace) };
         let changed = self.session.run_for_live(self.doc, edit)?;
         if changed.is_empty() {
@@ -297,21 +332,124 @@ impl PdfLiveEditor {
         }
         let objects = self.session.live_snapshot(self.doc).ok_or(PrepareError::NoChange)?;
         let action = self.next_action;
-        let change = diff(&changed, &objects, &self.ids, maker, &self.versions, action, changed.label.as_str())?;
-        self.next_action += 1;
-        let mut media = Vec::new();
-        for object in changed.after.values().flatten() {
-            if let Object::Stream(stream) = &**object
-                && stream.raw.len() > INLINE_STREAM_MAX
-            {
-                let hash = sha256(&stream.raw);
-                self.media.0.insert(hash, stream.raw.to_vec());
-                media.push(hash);
-            }
+        let mut change = diff(&changed, &objects, &self.ids, maker, &self.versions, action, changed.label.as_str())?;
+        // What the form calculated from this change is not part of it: the person who
+        // recalculates sends it (D516), so two people filling two fields don't collide on a total.
+        let (roots, derived) = calculated(&objects, &self.ids, &change);
+        let touched = change.set.iter().map(|s| s.id).chain(change.add.iter().map(|a| a.id)).collect::<Vec<_>>();
+        let calculated_count = touched.iter().filter(|id| derived.contains(id)).count();
+        if calculated_count > 0 && calculated_count < touched.len() {
+            change.set.retain(|s| !derived.contains(&s.id));
+            change.add.retain(|a| !derived.contains(&a.id));
+            change.holds.retain(|t| !matches!(t, Target::Field(id) if roots.contains(id)));
         }
+        let media = self.keep_media(&changed)?;
+        self.next_action += 1;
         let document_wide = route == Route::Step || change.holds.contains(&Target::Document);
         let entry = if document_wide { Entry::Step(Change { holds: vec![Target::Document], ..change }) } else { Entry::Objects(change) };
         Ok(Prepared { payload: write(&entry)?, media })
+    }
+
+    /// Keep the large stream data an edit made, to upload before its change; refused over
+    /// [`MAX_MEDIA_BYTES`].
+    fn keep_media(&mut self, changed: &pdfcraft_engine::ChangedObjects) -> Result<Vec<[u8; 32]>, PrepareError> {
+        let large = changed.after.values().flatten().filter_map(|object| match &**object {
+            Object::Stream(stream) if stream.raw.len() > INLINE_STREAM_MAX && placeholder_of(&stream.dict).is_none() => Some(stream),
+            _ => None,
+        });
+        let large: Vec<&Stream> = large.collect();
+        if large.iter().any(|s| s.raw.len() > MAX_MEDIA_BYTES) {
+            return Err(PrepareError::TooLarge);
+        }
+        Ok(large.into_iter().map(|stream| self.media.insert(stream.raw.to_vec())).collect())
+    }
+
+    /// Take back this person's last action, as far as nobody else has changed or holds it
+    /// since (D517). Nothing changes until the change is applied.
+    pub fn undo(&mut self) -> Result<Undo, PrepareError> {
+        self.undo_or_redo(false)
+    }
+
+    /// Do again what this person's last Undo took back.
+    pub fn redo(&mut self) -> Result<Undo, PrepareError> {
+        self.undo_or_redo(true)
+    }
+
+    pub fn can_undo(&self) -> bool {
+        self.history.can_undo()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        self.history.can_redo()
+    }
+
+    /// Run the form's calculations again, for the person who recalculates
+    /// ([`crate::calc::should_recalculate`]): the change of what they derived, or `None` when
+    /// nothing changes.
+    pub fn recalculate(&mut self) -> Result<Option<Prepared>, PrepareError> {
+        if self.read_only.is_some() {
+            return Ok(None);
+        }
+        let names: Vec<String> = match self.session.get(self.doc) {
+            Some(doc) => doc.calculation_order().fields.iter().map(|f| f.name.clone()).collect(),
+            None => return Ok(None),
+        };
+        if names.is_empty() {
+            return Ok(None);
+        }
+        let Some(maker) = self.maker.as_mut() else { return Err(PrepareError::NoPlace) };
+        let changed = self.session.run_for_live(self.doc, Edit::SetCalculationOrder { names })?;
+        if changed.is_empty() {
+            return Ok(None);
+        }
+        let objects = self.session.live_snapshot(self.doc).ok_or(PrepareError::NoChange)?;
+        let action = self.next_action;
+        let mut change = diff(&changed, &objects, &self.ids, maker, &self.versions, action, "Calculate")?;
+        // Only what draws the calculated fields: the order itself stays as it is.
+        let (_, derived) = calculated(&objects, &self.ids, &change);
+        change.set.retain(|s| derived.contains(&s.id));
+        change.add.retain(|a| derived.contains(&a.id));
+        change.remove.retain(|r| derived.contains(&r.id));
+        change.lists.clear();
+        change.holds.clear();
+        if change.set.is_empty() && change.add.is_empty() && change.remove.is_empty() {
+            return Ok(None);
+        }
+        let media = self.keep_media(&changed)?;
+        self.next_action += 1;
+        Ok(Some(Prepared { payload: write(&Entry::Derived(change))?, media }))
+    }
+
+    /// The live media shown as placeholders, to fetch.
+    pub fn missing_media(&self) -> Vec<[u8; 32]> {
+        self.media.missing()
+    }
+
+    /// Live media fetched: the placeholders standing for it are filled in.
+    pub fn media_arrived(&mut self, hash: [u8; 32], bytes: Vec<u8>) -> Result<(), MediaError> {
+        if sha256(&bytes) != hash {
+            return Err(MediaError::Mismatch);
+        }
+        let mut set = Vec::new();
+        if let Some(objects) = self.session.live_snapshot(self.doc) {
+            for id in self.versions.of.keys() {
+                let Some(r) = self.ids.num_of(*id) else { continue };
+                let Ok(object) = objects.try_get(r.num) else { continue };
+                if let Object::Stream(stream) = &*object
+                    && placeholder_of(&stream.dict).is_some_and(|(h, _)| h == hash)
+                {
+                    let mut dict = stream.dict.clone();
+                    dict.remove(PLACEHOLDER_KEY);
+                    dict.remove(PLACEHOLDER_LEN_KEY);
+                    set.push((r, Object::Stream(Stream::from_raw(dict, bytes.clone()))));
+                }
+            }
+        }
+        self.media.insert(bytes);
+        if !set.is_empty() {
+            self.session.apply_objects(self.doc, set, Vec::new(), RefreshScope::Document)?;
+        }
+        Ok(())
     }
 }
 
@@ -329,6 +467,7 @@ impl LiveEditor for PdfLiveEditor {
             log_ms: self.log_ms,
             base: self.base.clone(),
             redacted: self.redacted,
+            missing: self.media.missing(),
         }
     }
 
@@ -343,6 +482,7 @@ impl LiveEditor for PdfLiveEditor {
         self.log_ms = snapshot.log_ms;
         self.base = snapshot.base.clone();
         self.redacted = snapshot.redacted;
+        self.media.set_missing(&snapshot.missing);
     }
 
     fn apply(&mut self, entry: &EntryView<'_>) -> Result<Outcome, Crash> {
@@ -361,6 +501,8 @@ impl LiveEditor for PdfLiveEditor {
         if entry.seq.is_some() {
             self.log_ms = at_ms;
         }
+        // An own change in its place in the log goes into this person's Undo history.
+        let recorded = entry.own && entry.seq.is_some();
         let change = match entry_parsed {
             Entry::Keep { targets } => {
                 self.holds.keep(&targets, &sender, at_ms);
@@ -375,14 +517,14 @@ impl LiveEditor for PdfLiveEditor {
                 if !by.is_empty() {
                     return refused(Refusal::Waiting { by: by.iter().map(|h| h.participant.0).collect() });
                 }
-                return match self.apply_with(&change, &sender, true) {
+                return match self.apply_with(&change, &sender, true, recorded.then_some(true)) {
                     Ok(()) => applied,
                     Err(refusal) => self.refusal(refusal, read_stamp),
                 };
             }
             // What calculations derived: no hold, the last one wins (D516).
             Entry::Derived(change) => {
-                return match self.apply_with(&change, &sender, false) {
+                return match self.apply_with(&change, &sender, false, None) {
                     Ok(()) => applied,
                     Err(refusal) => self.refusal(refusal, read_stamp),
                 };
@@ -398,7 +540,7 @@ impl LiveEditor for PdfLiveEditor {
             }
         }
         // A won race overwrites the loser's change, whatever version it left.
-        if let Err(refusal) = self.apply_with(&change, &sender, losers.is_empty()) {
+        if let Err(refusal) = self.apply_with(&change, &sender, losers.is_empty(), recorded.then_some(false)) {
             return self.refusal(refusal, read_stamp);
         }
         let seq = entry.seq.unwrap_or(collab_core::ids::Seq(u64::MAX));
@@ -418,11 +560,70 @@ impl LiveEditor for PdfLiveEditor {
 }
 
 impl PdfLiveEditor {
-    fn apply_with(&mut self, change: &Change, sender: &Sender, check_versions: bool) -> Result<(), Refusal> {
+    /// Apply `change` from `sender`. With `record` (whether it is a step), it is this person's
+    /// own change in its place in the log, and goes into their Undo history.
+    fn apply_with(&mut self, change: &Change, sender: &Sender, check_versions: bool, record: Option<bool>) -> Result<(), Refusal> {
         let version = Version(sender.participant.0, change.action);
+        let before = record.map(|_| self.before(change));
         apply_change(&mut self.session, self.doc, &mut self.ids, &mut self.versions, &self.media, change, version, check_versions)?;
         self.redacted |= change.label == APPLY_REDACTIONS;
+        if let (Some(step), Some(sets)) = (record, before) {
+            let bytes = sets.iter().map(|(_, _, body)| serde_json::to_vec(body).map_or(0, |b| b.len())).sum::<usize>()
+                + change.lists.len() * 64
+                + change.add.len() * 32;
+            let done = Done {
+                label: change.label.clone(),
+                step,
+                version,
+                targets: change.holds.clone(),
+                sets,
+                adds: change.add.iter().map(|a| a.id).collect(),
+                lists: change.lists.clone(),
+                bytes,
+            };
+            let kind = self.kinds.remove(&change.action).unwrap_or(Kind::New);
+            self.history.record(done, kind);
+        }
         Ok(())
+    }
+
+    /// The objects `change` sets, as they are before it: their versions and bodies. Large
+    /// stream data is kept as live media, so an Undo can send it again.
+    fn before(&mut self, change: &Change) -> Vec<(LiveId, Version, crate::body::Body)> {
+        let Some(objects) = self.session.live_snapshot(self.doc) else { return Vec::new() };
+        let mut out = Vec::new();
+        for set in &change.set {
+            let Some(object) = self.ids.num_of(set.id).and_then(|r| objects.try_get(r.num).ok()) else { continue };
+            if let Object::Stream(stream) = &*object
+                && stream.raw.len() > INLINE_STREAM_MAX
+            {
+                self.media.insert(stream.raw.to_vec());
+            }
+            if let Ok(body) = encode(&object, &self.ids) {
+                out.push((set.id, self.versions.of(set.id), body));
+            }
+        }
+        out
+    }
+
+    fn undo_or_redo(&mut self, redo: bool) -> Result<Undo, PrepareError> {
+        if let Some(why) = self.read_only {
+            return Err(PrepareError::ReadOnly(why));
+        }
+        let Some(me) = self.participant else { return Err(PrepareError::NoPlace) };
+        let rank = self.rank.unwrap_or(me.0);
+        let action = self.next_action;
+        match self.history.plan(redo, &self.versions, &self.holds, (me.0, rank), self.log_ms, action) {
+            Plan::Nothing => Ok(Undo::Nothing),
+            Plan::Refused { left, .. } => Ok(Undo::Refused { left }),
+            Plan::Ready { change, report, step } => {
+                self.next_action += 1;
+                self.kinds.insert(action, if redo { Kind::Redo } else { Kind::Undo });
+                let media = change.set.iter().flat_map(|s| s.body.media()).collect();
+                let entry = if step { Entry::Step(change) } else { Entry::Objects(change) };
+                Ok(Undo::Ready { prepared: Prepared { payload: write(&entry)?, media }, report })
+            }
+        }
     }
 
     fn refusal(&self, refusal: Refusal, read_stamp: bool) -> Result<Outcome, Crash> {

@@ -174,6 +174,24 @@ pub enum BodyError {
 /// Where the data of large streams comes from: the room's live media, by SHA-256.
 pub trait MediaSource {
     fn media(&self, sha256: &[u8; 32]) -> Option<Vec<u8>>;
+    /// Whether data not here yet is put in as a placeholder ([`PLACEHOLDER_KEY`]) rather than
+    /// refused: an editor shows the change at once and fills it in when the media arrives.
+    fn placeholders(&self) -> bool {
+        false
+    }
+}
+
+/// The stream dictionary key of a placeholder for live media not here yet: its SHA-256, with
+/// its length under [`PLACEHOLDER_LEN_KEY`]. A placeholder reads as the media it stands for.
+pub const PLACEHOLDER_KEY: &[u8] = b"PCLiveMedia";
+pub const PLACEHOLDER_LEN_KEY: &[u8] = b"PCLiveMediaLength";
+
+/// The media a placeholder stream stands for, with its length.
+pub fn placeholder_of(dict: &Dict) -> Option<([u8; 32], u64)> {
+    let Some(Object::String(hash)) = dict.get(PLACEHOLDER_KEY) else { return None };
+    let hash: [u8; 32] = hash.bytes.as_slice().try_into().ok()?;
+    let len = u64::try_from(dict.int(PLACEHOLDER_LEN_KEY)?).ok()?;
+    Some((hash, len))
 }
 
 /// SHA-256 of `bytes`.
@@ -223,6 +241,14 @@ fn encode_at(object: &Object, ids: &IdTable, depth: usize) -> Result<Body, BodyE
         Object::Name(n) => Body::Name(Text(n.clone())),
         Object::Array(items) => Body::Array(items.iter().map(|o| encode_at(o, ids, depth + 1)).collect::<Result<_, _>>()?),
         Object::Dict(dict) => Body::Dict(encode_dict(dict, ids, depth)?),
+        Object::Stream(stream) if placeholder_of(&stream.dict).is_some() => {
+            let (hash, len) = placeholder_of(&stream.dict).unwrap_or(([0; 32], 0));
+            let mut dict = stream.dict.clone();
+            for key in [PLACEHOLDER_KEY, PLACEHOLDER_LEN_KEY, b"Length"] {
+                dict.remove(key);
+            }
+            Body::Stream { dict: encode_dict(&dict, ids, depth)?, data: Data::Media { sha256: hex(&hash), len } }
+        }
         Object::Stream(stream) => {
             let raw: &[u8] = &stream.raw;
             let data = if raw.len() > INLINE_STREAM_MAX {
@@ -287,11 +313,17 @@ fn decode_at(body: &Body, ids: &IdTable, media: &dyn MediaSource, depth: usize) 
                 }
                 Data::Media { sha256: hash, len } => {
                     let hash = unhex32(hash).ok_or(BodyError::Malformed("a media hash is not 64 hexadecimal digits"))?;
-                    let raw = media.media(&hash).ok_or(BodyError::MissingMedia(hash))?;
-                    if raw.len() as u64 != *len || sha256(&raw) != hash {
-                        return Err(BodyError::BadMedia);
+                    match media.media(&hash) {
+                        Some(raw) if raw.len() as u64 != *len || sha256(&raw) != hash => return Err(BodyError::BadMedia),
+                        Some(raw) => raw,
+                        None if media.placeholders() => {
+                            let mut dict = decode_dict(dict, ids, media, depth)?;
+                            dict.set(PLACEHOLDER_KEY.to_vec(), Object::String(PdfString { bytes: hash.to_vec(), hex: true }));
+                            dict.set(PLACEHOLDER_LEN_KEY.to_vec(), Object::Int(i64::try_from(*len).unwrap_or(i64::MAX)));
+                            return Ok(Object::Stream(Stream::from_raw(dict, Vec::new())));
+                        }
+                        None => return Err(BodyError::MissingMedia(hash)),
                     }
-                    raw
                 }
             };
             Object::Stream(Stream::from_raw(decode_dict(dict, ids, media, depth)?, raw))

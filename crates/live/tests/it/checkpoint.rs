@@ -102,10 +102,10 @@ fn shared_history(base: &Arc<Vec<u8>>, count: usize) -> (PdfLiveEditor, PdfLiveE
         };
         let prepared = author.prepare(edit).unwrap();
         // The author uploads the media; everyone fetches it before applying.
-        let media: Vec<([u8; 32], Vec<u8>)> = prepared.media.iter().map(|h| (*h, author.media.0[h].clone())).collect();
-        for (hash, bytes) in media {
-            ann.media.0.insert(hash, bytes.clone());
-            ben.media.0.insert(hash, bytes);
+        let media: Vec<Vec<u8>> = prepared.media.iter().filter_map(|h| author.media.bytes(h)).collect();
+        for bytes in media {
+            ann.media.insert(bytes.clone());
+            ben.media.insert(bytes);
         }
         log.0.push((me, prepared.payload));
         log.apply_from(step, &mut ann, 1);

@@ -52,6 +52,9 @@ pub enum CheckpointError {
     TooLarge(usize),
     #[error("the checkpoint's session data can't be used: {0}")]
     Malformed(&'static str),
+    /// Live media is still a placeholder: the agreed state is not all here.
+    #[error("live media is still missing")]
+    MissingMedia,
 }
 
 /// The session data, as JSON.
@@ -84,6 +87,9 @@ struct StoredHold {
 /// entry at `at`). `full` rewrites the whole file even without redactions (compaction).
 pub fn write_checkpoint(state: &Snapshot, at: Seq, stamp: Stamp, full: bool) -> Result<CheckpointOut, CheckpointError> {
     let objects = state.objects.as_ref().ok_or(CheckpointError::NoDocument)?;
+    if !state.missing.is_empty() {
+        return Err(CheckpointError::MissingMedia);
+    }
     let write = |e: pdfcraft_cos::CosError| CheckpointError::Write(e.to_string());
     let mut seed = sha256(&state.base).to_vec();
     seed.extend_from_slice(&at.0.to_be_bytes());

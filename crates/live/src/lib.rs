@@ -6,6 +6,7 @@
 
 pub mod apply;
 pub mod body;
+pub mod calc;
 pub mod checkpoint;
 pub mod diff;
 pub mod editor;
@@ -13,4 +14,6 @@ pub mod entry;
 pub mod holds;
 pub mod ids;
 pub mod lists;
+pub mod media;
 pub mod routes;
+pub mod undo;
