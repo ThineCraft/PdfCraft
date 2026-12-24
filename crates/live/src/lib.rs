@@ -4,5 +4,12 @@
 //! numbers do, and a canonical body ([`body`]) that names other objects by identity, so an
 //! editor can send the objects an edit changed and every other editor can apply them.
 
+pub mod apply;
 pub mod body;
+pub mod diff;
+pub mod editor;
+pub mod entry;
+pub mod holds;
 pub mod ids;
+pub mod lists;
+pub mod routes;
