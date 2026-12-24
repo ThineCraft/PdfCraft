@@ -20,6 +20,7 @@ struct Room {
     refuse: Option<LiveRefusal>,
     holds: Vec<HeldMark>,
     presence: Vec<Option<String>>,
+    history: Vec<bool>,
 }
 
 #[derive(Clone, Default)]
@@ -38,7 +39,8 @@ impl LiveLink for FakeLink {
         // The room shows its own changes at once, as the seat does.
         session.apply(id, edit).map_err(|e| LiveRefusal::Text(e.to_string()))
     }
-    fn history(&self, _session: &mut Session, _id: DocId, _redo: bool) -> Result<(), LiveRefusal> {
+    fn history(&self, _session: &mut Session, _id: DocId, redo: bool) -> Result<(), LiveRefusal> {
+        self.0.borrow_mut().history.push(redo);
         Err(LiveRefusal::Text("There's nothing of yours to undo.".into()))
     }
     fn others(&self) -> Vec<OtherPlace> {
@@ -83,6 +85,23 @@ fn refused_command_shows_not_available() {
     h.run_steps(3);
     assert_eq!(rotation(&h), 0, "nothing changed on the page");
     assert!(h.query_by_label_contains(NOT_AVAILABLE).is_some(), "the person is told the command isn't available");
+}
+
+#[test]
+fn undo_and_redo_go_to_the_room_while_live() {
+    let link = FakeLink::default();
+    let mut h = harness(&link);
+    let ctx = h.ctx.clone();
+    let id = h.state().views[0].id;
+    // As the live seat does: no snapshot undo, which would take back other people's work.
+    h.state_mut().session.set_live_undo(id, true);
+    assert!(h.state_mut().apply_edit(&ctx, Edit::RotatePages { pages: vec![0], degrees: 90 }));
+    h.run_steps(2);
+    assert!(h.state_mut().execute(&ctx, "edit.undo"));
+    assert!(h.state_mut().execute(&ctx, "edit.redo"));
+    h.run_steps(3);
+    assert_eq!(link.0.borrow().history, vec![false, true], "Undo and Redo were asked of the room");
+    assert!(h.query_by_label_contains("There's nothing of yours to undo.").is_some(), "the room's answer is shown");
 }
 
 #[test]

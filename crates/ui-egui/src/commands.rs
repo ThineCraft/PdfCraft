@@ -339,6 +339,11 @@ impl PdfCraftApp {
         if self.combine_showing() && matches!(spec.needs, commands::Needs::Undo | commands::Needs::Redo) {
             return self.combine_can_undo(spec.needs == commands::Needs::Undo);
         }
+        // Editing together, Undo and Redo ask the room (D517): this copy keeps no snapshots, and
+        // the room says when nothing of this person's is left to take back.
+        if self.live.is_some() && matches!(spec.needs, commands::Needs::Undo | commands::Needs::Redo) {
+            return self.active_ids().is_some();
+        }
         // Undo also takes back typing in a box open on the page, and Redo what Undo took there,
         // with no document step.
         (commands::is_enabled(spec, &self.session, self.active_ids().map(|(_, id)| id))
