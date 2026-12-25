@@ -429,6 +429,7 @@ impl PdfCraftApp {
             live_presence: None,
             live_refused: None,
             live_doc: None,
+            live_changes: 0,
             notices: craft::ui::notices::NoticeCenter::new(),
             progress_requests: Vec::new(),
             progress_cards: Default::default(),

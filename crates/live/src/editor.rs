@@ -203,6 +203,8 @@ pub struct PdfLiveEditor {
     history: PersonalHistory,
     /// Own actions sent as an Undo or a Redo, by action number.
     kinds: HashMap<u64, Kind>,
+    /// Moves with every change to the shown copy ([`Self::changes`]).
+    changes: u64,
 }
 
 /// The label of the one change whose checkpoint must rewrite the file.
@@ -263,6 +265,7 @@ impl PdfLiveEditor {
             redacted,
             history: PersonalHistory::default(),
             kinds: HashMap::new(),
+            changes: 0,
         })
     }
 
@@ -416,6 +419,12 @@ impl PdfLiveEditor {
 
     pub fn session_mut(&mut self) -> &mut Session {
         &mut self.session
+    }
+
+    /// A count that moves whenever the shown copy changed: a change applied, a copy put back or
+    /// media filled in. The screen draws its pages again when it moves.
+    pub fn changes(&self) -> u64 {
+        self.changes
     }
 
     pub fn doc(&self) -> DocId {
@@ -576,6 +585,7 @@ impl PdfLiveEditor {
         self.media.insert(bytes);
         if !set.is_empty() {
             self.session.apply_objects(self.doc, set, Vec::new(), RefreshScope::Document)?;
+            self.changes = self.changes.wrapping_add(1);
         }
         Ok(())
     }
@@ -603,6 +613,7 @@ impl LiveEditor for PdfLiveEditor {
         if let Some(objects) = &snapshot.objects {
             // The copy was shown before, so it shows again.
             let _ = self.session.live_restore(self.doc, objects.clone(), RefreshScope::Document);
+            self.changes = self.changes.wrapping_add(1);
         }
         self.ids = snapshot.ids.clone();
         self.versions = snapshot.versions.clone();
@@ -747,6 +758,7 @@ impl PdfLiveEditor {
         let version = Version(sender.participant.0, change.action);
         let before = record.map(|_| self.before(change));
         apply_change(&mut self.session, self.doc, &mut self.ids, &mut self.versions, &self.media, change, version, check_versions, self.saved_from)?;
+        self.changes = self.changes.wrapping_add(1);
         self.redacted |= change.label == APPLY_REDACTIONS;
         if let (Some(step), Some(sets)) = (record, before) {
             let bytes = sets.iter().map(|(_, _, body)| serde_json::to_vec(body).map_or(0, |b| b.len())).sum::<usize>()

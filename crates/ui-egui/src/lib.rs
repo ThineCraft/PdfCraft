@@ -585,6 +585,8 @@ pub struct PdfCraftApp {
     pub(crate) live_refused: Option<String>,
     /// The room's document shown, and its base count ([crate::live::LiveLink::document]).
     pub(crate) live_doc: Option<(DocId, u64)>,
+    /// The room's change count the pages were last drawn at ([crate::live::LiveLink::changes]).
+    pub(crate) live_changes: u64,
     /// A hosted page keeps the one document its host gave it: the person can't open another file
     /// or create or close documents (no Open, Open Recent, Close, New or Create, no recent list,
     /// no drops). Tabs derived from the host's document can still appear, but a save only ever

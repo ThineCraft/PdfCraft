@@ -347,6 +347,11 @@ pub mod web {
             let seat = self.0.seat().try_borrow().ok()?;
             seat.editor().map(|editor| (editor.doc(), self.0.shared.bases.get()))
         }
+
+        fn changes(&self) -> u64 {
+            let Ok(seat) = self.0.seat().try_borrow() else { return 0 };
+            seat.editor().map_or(0, |editor| editor.changes())
+        }
     }
 
     /// The page's clock: monotonic, in milliseconds.

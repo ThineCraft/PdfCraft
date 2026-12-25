@@ -6,6 +6,8 @@
 
 mod holds_view;
 mod presence;
+#[cfg(test)]
+mod tests;
 
 pub use holds_view::{HeldMark, HeldWhat, paint_marks};
 pub use presence::{MAX_PRESENCE_BYTES, Presence, TYPING_INTERVAL_MS, TypingThrottle};
@@ -64,6 +66,11 @@ pub trait LiveLink {
     /// app's own views.
     fn document(&self) -> Option<(DocId, u64)> {
         None
+    }
+    /// A count that changes whenever the room changed the shown document: someone else's change,
+    /// or this person's own put in its place. The screen draws its pages again when it moves.
+    fn changes(&self) -> u64 {
+        0
     }
 }
 
@@ -175,6 +182,18 @@ impl crate::PdfCraftApp {
         {
             self.live_doc = Some(shown);
             self.show_live_document(shown.0);
+        }
+        // Someone else's change, or this person's own put in its place, changed the room's copy
+        // outside the screen's own edit paths: the pages are drawn again from it.
+        let changes = self.live.as_ref().map_or(0, |link| link.changes());
+        if changes != self.live_changes {
+            self.live_changes = changes;
+            for view in &mut self.views {
+                if let Some(doc) = self.session.get(view.id) {
+                    view.document_changed(ctx, &doc.info);
+                }
+            }
+            ctx.request_repaint();
         }
         let Some(link) = self.live.as_ref() else { return };
         let place = self.active.and_then(|i| self.views.get(i)).map(|view| Presence {

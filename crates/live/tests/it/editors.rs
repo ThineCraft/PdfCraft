@@ -176,6 +176,33 @@ fn all_or_nothing() {
 }
 
 #[test]
+fn the_change_count_moves_with_every_change_to_the_shown_copy() {
+    let base = blank(1);
+    let (mut a, mut b) = (editor(&base, 1), editor(&base, 2));
+    let opened = b.changes();
+    let snapshot = b.snapshot();
+    let mut log = Log::default();
+    log.push(1, a.prepare(note(0, "From Ann")).unwrap().payload);
+    log.apply_from(0, &mut b, 2);
+    let applied = b.changes();
+    assert_ne!(applied, opened, "another person's change moved the count");
+    b.restore(&snapshot);
+    assert_ne!(b.changes(), applied, "a copy put back moved the count");
+    let restored = b.changes();
+    // Removing an object at a version it never had: refused, nothing applied.
+    let bad = Entry::Objects(Change {
+        action: 9,
+        label: "x".into(),
+        remove: vec![RemoveObject { id: LiveId(0, 1), base: Version(9, 9) }],
+        ..Change::default()
+    });
+    let mut log = Log::default();
+    log.push(1, write(&bad).unwrap());
+    assert!(reason(&log.apply_from(0, &mut b, 2)[0]).is_some(), "the change does nothing");
+    assert_eq!(b.changes(), restored, "a change that did nothing leaves the count");
+}
+
+#[test]
 fn own_entry_applied_like_others() {
     let base = blank(1);
     let (mut a, mut b) = (editor(&base, 1), editor(&base, 2));
