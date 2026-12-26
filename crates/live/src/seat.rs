@@ -4,11 +4,12 @@
 //!
 //! Nothing here logs a name, typed text, a payload or file bytes.
 
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use collab_core::ids::Seq;
 use collab_live::client::{Effect, Event, LiveEditor, Mode, Stamp, Step};
-use live_seat::{Agreed, BaseKind, Checkpoint, LiveEditorMsg, LiveSeat, Refused, SeatAdapter};
+use live_seat::{Agreed, BaseKind, Checkpoint, LiveEditorMsg, LiveSeat, Refused, SeatAdapter, SeatError};
 use pdfcraft_engine::{Edit, Session};
 use protocol::live::{LivePerson, ParticipantNo};
 use serde_json::{Value as Json, json};
@@ -25,8 +26,17 @@ pub const MAX_PRESENCE_BYTES: usize = 1024;
 /// The name the room's file is opened under; the page shows the document's own name.
 const FILE_NAME: &str = "document.pdf";
 
-/// Why a change with large media was not sent: the room's media upload is not there yet.
-pub const MEDIA_NOT_YET: &str = "Pictures and files can't be added while editing together yet.";
+/// The reason of the `change_refused` notice for a change whose live media could not be
+/// stored; ShareCraft's page words it ("Your change couldn't be shared, so it wasn't kept.").
+pub const MEDIA_FAILED: &str = "media_failed";
+/// How long a failed fetch of live media waits before it is asked for again.
+pub const MEDIA_RETRY_MS: u64 = 10_000;
+/// How many times live media is asked for before the placeholder stays.
+pub const MEDIA_FETCH_TRIES: u32 = 3;
+/// The type live media is uploaded as: ShareCraft keeps any PDF stream data under it.
+pub const MEDIA_TYPE: &str = "application/octet-stream";
+/// What the editor gives back when a change waits for its media (never shown).
+const PARKED: &str = "\u{0}waiting for live media";
 /// Undo found nothing of this person's to take back.
 pub const NOTHING_TO_UNDO: &str = "There's nothing of yours to undo.";
 /// Undo found that someone else changed or holds what the action touched.
@@ -47,6 +57,49 @@ pub struct PdfSeatAdapter {
     held: Vec<HeldPlace>,
     /// Where a new editor's action numbers start ([`PdfLiveEditor::set_action_floor`]).
     action_floor: u64,
+    /// Live media going up and coming down (D520).
+    media: MediaTraffic,
+}
+
+/// A change waiting for its live media to be stored before it is sent (D520).
+struct Parked {
+    payload: String,
+    mode: Mode,
+    media: Vec<[u8; 32]>,
+}
+
+/// Live media to upload: its SHA-256 and data.
+pub struct MediaPut {
+    pub sha256: [u8; 32],
+    pub bytes: Vec<u8>,
+}
+
+/// The data is a person's file: Debug gives its length only.
+impl std::fmt::Debug for MediaPut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MediaPut").field("bytes", &self.bytes.len()).finish()
+    }
+}
+
+/// One fetch of live media: when it was last asked for, how often, and whether the answer is
+/// still on its way.
+struct Fetch {
+    at_ms: u64,
+    tries: u32,
+    asked: bool,
+}
+
+#[derive(Default)]
+struct MediaTraffic {
+    /// This person's changes waiting for their media, in the order they were made.
+    parked: VecDeque<Parked>,
+    /// Media the room has stored, so it is not uploaded again.
+    stored: BTreeSet<[u8; 32]>,
+    /// Asked to upload, with no answer yet.
+    putting: BTreeSet<[u8; 32]>,
+    /// To be posted for upload.
+    puts: Vec<MediaPut>,
+    fetches: BTreeMap<[u8; 32], Fetch>,
 }
 
 impl PdfSeatAdapter {
@@ -61,6 +114,7 @@ impl PdfSeatAdapter {
             last_change_ms: None,
             held: Vec::new(),
             action_floor: 0,
+            media: MediaTraffic::default(),
         }
     }
 
@@ -279,29 +333,147 @@ fn mode(prepared: &Prepared) -> Mode {
     if prepared.step { Mode::WaitForServer } else { Mode::ShowAtOnce }
 }
 
-fn sendable(prepared: Prepared) -> Result<(String, Mode), String> {
-    if !prepared.media.is_empty() {
-        return Err(MEDIA_NOT_YET.to_owned());
+/// Sends the change `make` prepares, or, when it names live media the room has not stored or
+/// an earlier change still waits for its media, parks it until its media is stored (D520).
+/// The seat's checks run as for any change, so a refused one is refused at once.
+fn submit_prepared(
+    seat: &mut LiveSeat<PdfSeatAdapter>,
+    now_ms: u64,
+    make: impl FnOnce(&mut PdfLiveEditor) -> Result<Prepared, String>,
+) -> Result<Vec<LiveEditorMsg>, Refused> {
+    let traffic = &seat.adapter().media;
+    let behind = !traffic.parked.is_empty();
+    let stored = traffic.stored.clone();
+    let mut parked = None;
+    let result = seat.submit(now_ms, |editor, _| {
+        let prepared = make(editor)?;
+        if behind || prepared.media.iter().any(|hash| !stored.contains(hash)) {
+            let media = prepared.media.iter().map(|hash| (*hash, editor.media.bytes(hash))).collect::<Vec<_>>();
+            parked = Some((Parked { mode: mode(&prepared), media: prepared.media, payload: prepared.payload }, media));
+            return Err(PARKED.to_owned());
+        }
+        let mode = mode(&prepared);
+        Ok((prepared.payload, mode))
+    });
+    match result {
+        Err(Refused { error: SeatError::Editor(text), out }) if text == PARKED => {
+            if let Some((change, media)) = parked {
+                seat.adapter_mut().media.park(change, media);
+            }
+            Ok(out)
+        }
+        other => other,
     }
-    let mode = mode(&prepared);
-    Ok((prepared.payload, mode))
+}
+
+impl MediaTraffic {
+    /// Keep `change` until its media is stored, and ask to upload what is not stored or on
+    /// its way.
+    fn park(&mut self, change: Parked, media: Vec<([u8; 32], Option<Vec<u8>>)>) {
+        for (sha256, bytes) in media {
+            if self.stored.contains(&sha256) || self.putting.contains(&sha256) {
+                continue;
+            }
+            // The editor keeps what it sends; without it the upload fails as the room's would.
+            self.putting.insert(sha256);
+            self.puts.push(MediaPut { sha256, bytes: bytes.unwrap_or_default() });
+        }
+        self.parked.push_back(change);
+    }
+
+    /// The parked changes at the front whose media is all stored, taken off.
+    fn ready(&mut self) -> Vec<Parked> {
+        let mut out = Vec::new();
+        while self.parked.front().is_some_and(|change| change.media.iter().all(|hash| self.stored.contains(hash))) {
+            out.extend(self.parked.pop_front());
+        }
+        out
+    }
+}
+
+/// The live media to upload now, each once.
+pub fn take_media_puts(seat: &mut LiveSeat<PdfSeatAdapter>) -> Vec<MediaPut> {
+    std::mem::take(&mut seat.adapter_mut().media.puts)
+}
+
+/// The room stored (`ok`) or did not store the live media `sha256`: the changes waiting for it
+/// are sent, in order, or dropped with a notice.
+pub fn media_stored(seat: &mut LiveSeat<PdfSeatAdapter>, now_ms: u64, sha256: [u8; 32], ok: bool) -> Vec<LiveEditorMsg> {
+    let mut out = Vec::new();
+    let traffic = &mut seat.adapter_mut().media;
+    traffic.putting.remove(&sha256);
+    if ok {
+        traffic.stored.insert(sha256);
+    } else {
+        let before = traffic.parked.len();
+        traffic.parked.retain(|change| !change.media.contains(&sha256));
+        if traffic.parked.len() < before {
+            out.push(LiveEditorMsg::Notice(json!({ "kind": "change_refused", "reason": MEDIA_FAILED })));
+        }
+    }
+    for change in seat.adapter_mut().media.ready() {
+        let Parked { payload, mode, .. } = change;
+        match seat.submit(now_ms, move |_, _| Ok((payload, mode))) {
+            Ok(sent) => out.extend(sent),
+            Err(refused) => {
+                out.extend(refused.out);
+                out.push(LiveEditorMsg::Notice(json!({ "kind": "change_refused", "reason": MEDIA_FAILED })));
+            }
+        }
+    }
+    out
+}
+
+/// The live media shown as placeholders to ask the room for now: each once while its answer is
+/// on its way, again [`MEDIA_RETRY_MS`] after a failure, [`MEDIA_FETCH_TRIES`] times at most.
+pub fn media_to_fetch(seat: &mut LiveSeat<PdfSeatAdapter>, now_ms: u64) -> Vec<[u8; 32]> {
+    let Some((adapter, editor)) = seat.adapter_and_editor() else { return Vec::new() };
+    let missing = editor.missing_media();
+    let fetches = &mut adapter.media.fetches;
+    fetches.retain(|hash, _| missing.contains(hash));
+    let mut out = Vec::new();
+    for hash in missing {
+        let fetch = fetches.entry(hash).or_insert(Fetch { at_ms: 0, tries: 0, asked: false });
+        let due = fetch.tries == 0 || now_ms.saturating_sub(fetch.at_ms) >= MEDIA_RETRY_MS;
+        if fetch.asked || fetch.tries >= MEDIA_FETCH_TRIES || !due {
+            continue;
+        }
+        fetch.asked = true;
+        fetch.tries += 1;
+        fetch.at_ms = now_ms;
+        out.push(hash);
+    }
+    out
+}
+
+/// The room's answer to a fetch of `sha256`: its data, or `None` when it had none. Data that
+/// does not match the hash counts as a failure.
+pub fn media_fetched(seat: &mut LiveSeat<PdfSeatAdapter>, now_ms: u64, sha256: [u8; 32], bytes: Option<Vec<u8>>) {
+    let Some((adapter, editor)) = seat.adapter_and_editor() else { return };
+    let filled = bytes.is_some_and(|bytes| editor.media_arrived(sha256, bytes).is_ok());
+    if filled {
+        adapter.media.fetches.remove(&sha256);
+    } else if let Some(fetch) = adapter.media.fetches.get_mut(&sha256) {
+        fetch.asked = false;
+        fetch.at_ms = now_ms;
+    }
 }
 
 /// Sends one edit made on the screen through the seat.
 pub fn submit_edit(seat: &mut LiveSeat<PdfSeatAdapter>, now_ms: u64, edit: Edit) -> Result<Vec<LiveEditorMsg>, Refused> {
-    let out = seat.submit(now_ms, move |editor, _| editor.prepare(edit).map_err(|e| e.to_string()).and_then(sendable))?;
+    let out = submit_prepared(seat, now_ms, move |editor| editor.prepare(edit).map_err(|e| e.to_string()))?;
     seat.adapter_mut().changed_at(now_ms);
     Ok(out)
 }
 
 /// Sends this person's Undo (or Redo, with `redo`) through the seat.
 pub fn submit_undo(seat: &mut LiveSeat<PdfSeatAdapter>, now_ms: u64, redo: bool) -> Result<Vec<LiveEditorMsg>, Refused> {
-    let out = seat.submit(now_ms, move |editor, _| {
+    let out = submit_prepared(seat, now_ms, move |editor| {
         let undo = if redo { editor.redo() } else { editor.undo() };
         match undo.map_err(|e| e.to_string())? {
             Undo::Nothing => Err(NOTHING_TO_UNDO.to_owned()),
             Undo::Refused { .. } => Err(UNDO_REFUSED.to_owned()),
-            Undo::Ready { prepared, .. } => sendable(prepared),
+            Undo::Ready { prepared, .. } => Ok(prepared),
         }
     })?;
     // An Undo holds what it takes back, as an edit does: let go after the same quiet while.
@@ -319,6 +491,5 @@ pub fn submit_recalculation(seat: &mut LiveSeat<PdfSeatAdapter>, now_ms: u64) ->
         Some(Ok(Some(prepared))) => prepared,
         _ => return Ok(None),
     };
-    let sendable = sendable(prepared);
-    seat.submit(now_ms, move |_, _| sendable).map(Some)
+    submit_prepared(seat, now_ms, move |_| Ok(prepared)).map(Some)
 }

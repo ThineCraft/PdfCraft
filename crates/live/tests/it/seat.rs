@@ -6,10 +6,14 @@ use collab_core::ids::Seq;
 use collab_live::client::{Effect, EntryView, Event, LiveEditor, Stamp, Step};
 use live_seat::{Agreed, CrashNotes, LiveEditorMsg, LivePageMsg, LiveSeat, PageBase, SeatAdapter};
 use pdfcraft_live::apply::Refusal;
+use pdfcraft_live::body::sha256;
 use pdfcraft_live::checkpoint::{fingerprint, write_checkpoint};
 use pdfcraft_live::editor::{HeldKind, LiveNotice, PdfLiveEditor};
 use pdfcraft_live::entry::{Entry, Target, parse};
-use pdfcraft_live::seat::{MAX_PRESENCE_BYTES, PdfSeatAdapter, Upkeep, notice_json, submit_edit};
+use pdfcraft_live::seat::{
+    MAX_PRESENCE_BYTES, MEDIA_FAILED, MEDIA_FETCH_TRIES, MEDIA_RETRY_MS, PdfSeatAdapter, Upkeep, media_fetched, media_stored, media_to_fetch,
+    notice_json, submit_edit, take_media_puts,
+};
 use protocol::live::{LivePerson, ParticipantNo};
 use serde_json::{Value as Json, json};
 
@@ -212,4 +216,126 @@ fn others_holds_are_kept_for_the_screen() {
     let held = seat.adapter().held();
     assert_eq!(held.len(), 1, "Ben's comment is held");
     assert_eq!((held[0].participant, held[0].kind, held[0].page), (2, HeldKind::Comment, 0));
+}
+
+/// Random-looking bytes that no filter shrinks under the inline limit.
+fn noise(len: usize) -> Vec<u8> {
+    let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 24) as u8
+        })
+        .collect()
+}
+
+fn attachment(bytes: Vec<u8>) -> pdfcraft_engine::Edit {
+    pdfcraft_engine::Edit::AddAttachment { name: "photo.bin".into(), bytes, description: None, mime: None }
+}
+
+/// The payloads of the entries in `out`, in order.
+fn entry_payloads(out: &[LiveEditorMsg]) -> Vec<String> {
+    sends(out).iter().filter(|f| f["type"] == "entry").map(|f| f["payload"].as_str().unwrap().to_owned()).collect()
+}
+
+/// Whether `payload` carries live media.
+fn names_media(payload: &str) -> bool {
+    match parse(payload).unwrap() {
+        Entry::Objects(change) | Entry::Step(change) | Entry::Derived(change) => {
+            change.set.iter().any(|s| !s.body.media().is_empty()) || change.add.iter().any(|a| !a.body.media().is_empty())
+        }
+        _ => false,
+    }
+}
+
+/// D520: large stream data is uploaded before the entry naming it is sent.
+#[test]
+fn a_change_with_media_waits_until_its_media_is_stored() {
+    let mut seat = live_seat(3);
+    let bytes = noise(100 * 1024);
+    let out = submit_edit(&mut seat, 10, attachment(bytes.clone())).expect("the change waits, it is not refused");
+    assert!(entry_payloads(&out).is_empty(), "nothing goes out before the media is stored");
+    assert_eq!(seat.waiting(), 0);
+    let puts = take_media_puts(&mut seat);
+    assert_eq!(puts.len(), 1);
+    assert_eq!(puts[0].sha256, sha256(&puts[0].bytes));
+    assert!(puts[0].bytes.len() >= bytes.len() / 2, "the stream's data, not a stand-in");
+    assert!(take_media_puts(&mut seat).is_empty(), "each upload is asked for once");
+    let out = media_stored(&mut seat, 20, puts[0].sha256, true);
+    let payloads = entry_payloads(&out);
+    assert_eq!(payloads.len(), 1, "stored: the change goes out");
+    assert!(names_media(&payloads[0]));
+    assert_eq!(seat.waiting(), 1);
+}
+
+/// Changes made meanwhile keep their order behind the one whose media is uploading.
+#[test]
+fn later_changes_wait_behind_one_whose_media_is_uploading() {
+    let mut seat = live_seat(3);
+    submit_edit(&mut seat, 10, attachment(noise(100 * 1024))).unwrap();
+    let out = submit_edit(&mut seat, 11, note(0, "After")).unwrap();
+    assert!(entry_payloads(&out).is_empty(), "the comment waits its turn");
+    let put = take_media_puts(&mut seat).remove(0);
+    let payloads = entry_payloads(&media_stored(&mut seat, 20, put.sha256, true));
+    assert_eq!(payloads.len(), 2);
+    assert!(names_media(&payloads[0]) && !names_media(&payloads[1]), "first the attachment, then the comment");
+}
+
+/// A failed upload drops its change with a notice the page words; the queue moves on.
+#[test]
+fn a_failed_upload_drops_its_change_and_says_so() {
+    let mut seat = live_seat(3);
+    submit_edit(&mut seat, 10, attachment(noise(100 * 1024))).unwrap();
+    submit_edit(&mut seat, 11, note(0, "After")).unwrap();
+    let put = take_media_puts(&mut seat).remove(0);
+    let out = media_stored(&mut seat, 20, put.sha256, false);
+    let notices: Vec<&Json> = out.iter().filter_map(|m| if let LiveEditorMsg::Notice(n) = m { Some(n) } else { None }).collect();
+    assert_eq!(notices, vec![&json!({"kind":"change_refused","reason":MEDIA_FAILED})]);
+    let payloads = entry_payloads(&out);
+    assert_eq!(payloads.len(), 1, "the comment still goes out");
+    assert!(!names_media(&payloads[0]));
+    assert_eq!(seat.waiting(), 1);
+}
+
+/// Media another person added is fetched in the background, again after a failure, a few times.
+#[test]
+fn others_media_is_fetched_and_filled_in() {
+    let mut ann = PdfLiveEditor::open(pdfcraft_engine::Session::new(), "document.pdf", Arc::new(blank()), "doc-1").unwrap();
+    ann.set_participant(ParticipantNo(2));
+    let prepared = ann.prepare(attachment(noise(100 * 1024))).unwrap();
+    let hash = prepared.media[0];
+    let bytes = ann.media.bytes(&hash).unwrap();
+    let mut seat = live_seat(3);
+    applied(seat.editor_mut().unwrap(), 2, false, 1, &prepared.payload);
+    assert_eq!(media_to_fetch(&mut seat, 100), [hash]);
+    assert!(media_to_fetch(&mut seat, 101).is_empty(), "asked once while the answer is on its way");
+    media_fetched(&mut seat, 200, hash, None);
+    assert!(media_to_fetch(&mut seat, 201).is_empty(), "not again at once");
+    assert_eq!(media_to_fetch(&mut seat, 200 + MEDIA_RETRY_MS), [hash], "again after a while");
+    // Bytes that don't match the hash count as a failure.
+    media_fetched(&mut seat, 300, hash, Some(b"wrong".to_vec()));
+    assert_eq!(seat.editor().unwrap().missing_media(), [hash]);
+    let retry = 300 + MEDIA_RETRY_MS;
+    assert_eq!(media_to_fetch(&mut seat, retry), [hash]);
+    media_fetched(&mut seat, retry, hash, Some(bytes));
+    assert!(seat.editor().unwrap().missing_media().is_empty(), "filled in");
+    assert!(media_to_fetch(&mut seat, retry + 10 * MEDIA_RETRY_MS).is_empty());
+}
+
+#[test]
+fn a_fetch_is_tried_a_few_times_only() {
+    let mut ann = PdfLiveEditor::open(pdfcraft_engine::Session::new(), "document.pdf", Arc::new(blank()), "doc-1").unwrap();
+    ann.set_participant(ParticipantNo(2));
+    let prepared = ann.prepare(attachment(noise(100 * 1024))).unwrap();
+    let mut seat = live_seat(3);
+    applied(seat.editor_mut().unwrap(), 2, false, 1, &prepared.payload);
+    let mut now = 0;
+    for _ in 0..MEDIA_FETCH_TRIES {
+        now += MEDIA_RETRY_MS;
+        assert_eq!(media_to_fetch(&mut seat, now).len(), 1);
+        media_fetched(&mut seat, now, prepared.media[0], None);
+    }
+    assert!(media_to_fetch(&mut seat, now + 100 * MEDIA_RETRY_MS).is_empty(), "given up");
 }

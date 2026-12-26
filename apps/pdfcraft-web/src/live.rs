@@ -39,9 +39,41 @@ pub fn presence_page(note: &str) -> Option<usize> {
     note.get("page")?.as_u64().and_then(|page| usize::try_from(page).ok())
 }
 
+/// A SHA-256 as the page writes it: 64 lowercase hexadecimal digits.
+pub fn hex(hash: &[u8; 32]) -> String {
+    hash.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// A SHA-256 from the page, only in the form [`hex`] writes.
+pub fn unhex(text: &str) -> Option<[u8; 32]> {
+    let digits = text.as_bytes();
+    if digits.len() != 64 || !digits.iter().all(|d| d.is_ascii_digit() || (b'a'..=b'f').contains(d)) {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (byte, pair) in out.iter_mut().zip(digits.chunks(2)) {
+        *byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hashes_go_to_the_page_as_lowercase_hex_and_back() {
+        let mut hash = [0u8; 32];
+        hash[0] = 0xab;
+        hash[31] = 0x07;
+        let text = hex(&hash);
+        assert_eq!(text.len(), 64);
+        assert!(text.starts_with("ab") && text.ends_with("07"));
+        assert_eq!(unhex(&text), Some(hash));
+        assert_eq!(unhex(&text.to_uppercase()), None, "only the page's own form");
+        assert_eq!(unhex(&text[..62]), None);
+        assert_eq!(unhex(&format!("{}zz", &text[..62])), None);
+    }
 
     #[test]
     fn live_mode_ignores_open_and_never_saves() {
@@ -75,7 +107,11 @@ pub mod web {
     };
     use pdfcraft_engine::{DocId, Edit, Session};
     use pdfcraft_live::editor::HeldKind;
-    use pdfcraft_live::seat::{PdfSeatAdapter, submit_edit, submit_recalculation, submit_undo, submit_upkeep};
+    use pdfcraft_live::media::MAX_MEDIA_BYTES;
+    use pdfcraft_live::seat::{
+        MEDIA_TYPE, PdfSeatAdapter, media_fetched, media_stored, media_to_fetch, submit_edit, submit_recalculation, submit_undo, submit_upkeep,
+        take_media_puts,
+    };
     use pdfcraft_ui_egui::PdfCraftApp;
     use pdfcraft_ui_egui::live::{HeldMark, HeldWhat, LiveLink, LiveRefusal, OtherPlace};
     use serde_json::{Map, Value as Json};
@@ -178,6 +214,7 @@ pub mod web {
             let now = now_ms();
             self.send_due(now, submit_recalculation);
             self.send_due(now, submit_upkeep);
+            self.send_media(now);
             let mut shown = std::mem::take(&mut app.session);
             let (before, result) = self.shared.core.during(&mut shown, now, |session| {
                 std::mem::swap(session, &mut app.session);
@@ -211,6 +248,78 @@ pub mod web {
             }
         }
 
+        /// Asks the page to upload this person's live media and to fetch what others added
+        /// (D520): ShareCraft's host answers with `live-media-stored` and `live-media`.
+        fn send_media(&self, now: u64) {
+            let (puts, fetches) = {
+                let Ok(mut seat) = self.seat().try_borrow_mut() else { return };
+                (take_media_puts(&mut seat), media_to_fetch(&mut seat, now))
+            };
+            for put in puts {
+                let array = js_sys::Uint8Array::from(put.bytes.as_slice());
+                let fields =
+                    [("sha256", JsValue::from(super::hex(&put.sha256))), ("mime", JsValue::from(MEDIA_TYPE)), ("bytes", array.clone().into())];
+                self.post_raw("live-media-put", &fields, Some(&array.buffer()));
+            }
+            for hash in fetches {
+                self.post_raw("live-media-get", &[("sha256", JsValue::from(super::hex(&hash)))], None);
+            }
+        }
+
+        /// Posts one message the seat does not make, `pdfcraft:<kind>`, moving `transfer`.
+        fn post_raw(&self, kind: &str, fields: &[(&str, JsValue)], transfer: Option<&js_sys::ArrayBuffer>) {
+            let object = js_sys::Object::new();
+            let mut set = js_sys::Reflect::set(&object, &"type".into(), &format!("{PREFIX}:{kind}").into()).is_ok();
+            for (name, value) in fields {
+                set &= js_sys::Reflect::set(&object, &(*name).into(), value).is_ok();
+            }
+            let posted = set
+                && match transfer {
+                    Some(buffer) => self.shared.parent.post_message_with_transfer(&object, &self.shared.origin, &js_sys::Array::of1(buffer)).is_ok(),
+                    None => self.shared.parent.post_message(&object, &self.shared.origin).is_ok(),
+                };
+            if !posted {
+                log::warn!("live: {kind} could not be posted");
+            }
+        }
+
+        /// The host's answers about live media; `true` when `data` was one.
+        fn hear_media(&self, data: &JsValue) -> bool {
+            let Some(kind) = field(data, "type")
+                .and_then(|kind| kind.dyn_ref::<js_sys::JsString>().filter(|kind| kind.length() <= MAX_TYPE_CHARS).and_then(|kind| kind.as_string()))
+            else {
+                return false;
+            };
+            let stored = kind == format!("{PREFIX}:live-media-stored");
+            if !stored && kind != format!("{PREFIX}:live-media") {
+                return false;
+            }
+            let hash = field(data, "sha256").and_then(|value| value.as_string()).and_then(|text| super::unhex(&text));
+            let Some(hash) = hash else {
+                log::warn!("live: a media answer without its hash was refused");
+                return true;
+            };
+            let Ok(mut seat) = self.seat().try_borrow_mut() else {
+                log::warn!("live: a media answer came while the seat was busy");
+                return true;
+            };
+            let now = now_ms();
+            if stored {
+                let ok = field(data, "ok").and_then(|value| value.as_bool()) == Some(true);
+                let out = media_stored(&mut seat, now, hash, ok);
+                drop(seat);
+                self.post_all(&out);
+            } else {
+                let bytes = field(data, "bytes")
+                    .and_then(|value| bytes_view(&value))
+                    .filter(|bytes| bytes.length() as usize <= MAX_MEDIA_BYTES)
+                    .map(|bytes| bytes.to_vec());
+                media_fetched(&mut seat, now, hash, bytes);
+            }
+            self.shared.ctx.request_repaint();
+            true
+        }
+
         /// Posts what the screen's own change produced.
         pub fn post_all(&self, out: &[LiveEditorMsg]) {
             for message in out {
@@ -219,6 +328,9 @@ pub mod web {
         }
 
         fn hear(&self, data: &JsValue) {
+            if self.hear_media(data) {
+                return;
+            }
             let message = match read(data) {
                 Ok(Some(message)) => message,
                 Ok(None) => return,
@@ -265,6 +377,8 @@ pub mod web {
             match result {
                 Ok(out) => {
                     self.0.post_all(&out);
+                    // A change that waits for its media asks for the upload now, not next frame.
+                    self.0.send_media(now_ms());
                     Ok(())
                 }
                 Err(refused) => {
