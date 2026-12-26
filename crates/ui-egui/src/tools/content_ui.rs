@@ -1220,43 +1220,45 @@ pub(crate) fn hint(ui: &mut egui::Ui) {
 impl crate::PdfCraftApp {
     /// Pick an image file for the active document, read it, and call `then` with its name and
     /// bytes on the frame the answer arrives, and only if that document is still the active one.
-    #[cfg(not(target_arch = "wasm32"))]
+    /// The desktop answers with a path, read here; the web with the file's bytes.
     fn pick_image(&mut self, title: &str, then: impl FnOnce(&mut Self, &egui::Context, String, Vec<u8>) + 'static) {
         let request = craft::host::PickRequest::open("image")
             .title(title)
             .filter(tl!("Images"), &["png", "jpg", "jpeg", "tif", "tiff", "gif", "bmp", "jp2", "j2k", "jpx"]);
         let target = self.pick_target(self.active_ids().map(|(_, id)| id));
-        self.pick_first(request, target, move |app: &mut Self, ctx: &egui::Context, path: std::path::PathBuf| match std::fs::read(&path) {
-            Ok(bytes) => {
-                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                then(app, ctx, name, bytes);
+        self.pick_file(request, target, move |app: &mut Self, ctx: &egui::Context, picked| match picked {
+            craft::host::Picked::Paths(paths) => {
+                let Some(path) = paths.into_iter().next() else { return };
+                match std::fs::read(&path) {
+                    Ok(bytes) => {
+                        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        then(app, ctx, name, bytes);
+                    }
+                    Err(e) => app.notify_fmt("Couldn't read {name}: {e}", &[("name", &path.display().to_string()), ("e", &e.to_string())]),
+                }
             }
-            Err(e) => app.notify_fmt("Couldn't read {name}: {e}", &[("name", &path.display().to_string()), ("e", &e.to_string())]),
+            craft::host::Picked::Contents(files) => {
+                if let Some((name, bytes)) = files.into_iter().next() {
+                    then(app, ctx, name, bytes);
+                }
+            }
+            _ => {}
         });
     }
 
     /// Edit a PDF ▸ Add content ▸ Image: pick a file and place it in the middle of the current page.
     pub fn add_image_dialog(&mut self) {
-        #[cfg(not(target_arch = "wasm32"))]
         self.pick_image(tl!("Choose an image"), |app, ctx, name, bytes| app.add_image(ctx, name, bytes));
-        #[cfg(target_arch = "wasm32")]
-        self.notify_tr("Adding images arrives on the web with file pickers for images");
     }
 
     /// Edit text & images ▸ Replace Image: pick a file to draw in a page image's place.
     pub(crate) fn replace_page_image_dialog(&mut self, page: usize, index: usize) {
-        #[cfg(not(target_arch = "wasm32"))]
         self.pick_image(tl!("Replace image"), move |app, ctx, name, bytes| {
             app.apply_edit(
                 ctx,
                 Edit::EditPageImage { page, index, change: pdfcraft_engine::ImageEdit::Replace { name, bytes: std::sync::Arc::new(bytes) } },
             );
         });
-        #[cfg(target_arch = "wasm32")]
-        self.notify_fmt(
-            "Replacing images on page {p} arrives on the web with image pickers ({i})",
-            &[("p", &(page + 1).to_string()), ("i", &index.to_string())],
-        );
     }
 
     /// Edit text & images ▸ Save Image As.
@@ -1402,15 +1404,9 @@ impl crate::PdfCraftApp {
 
     /// Edit image ▸ Replace: pick a file for the selected image.
     pub fn replace_image_dialog(&mut self, page: usize, index: usize) {
-        #[cfg(not(target_arch = "wasm32"))]
         self.pick_image(tl!("Replace image"), move |app, ctx, name, bytes| {
             app.apply_edit(ctx, Edit::ReplaceImage { page, index, name, bytes: std::sync::Arc::new(bytes) });
         });
-        #[cfg(target_arch = "wasm32")]
-        {
-            let _ = (page, index);
-            self.notify_tr("Replacing images arrives on the web with image file pickers");
-        }
     }
 
     /// Place image `bytes` in the middle of the current page and select it.

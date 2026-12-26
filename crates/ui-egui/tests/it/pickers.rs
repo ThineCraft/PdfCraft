@@ -219,6 +219,41 @@ fn a_pick_for_a_document_that_is_no_longer_active_is_dropped() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// An 8 × 4 grey picture.
+fn png() -> Vec<u8> {
+    let img = craft_image_codecs::Image::from_u8(8, 4, craft_image_codecs::ChannelLayout::Rgb, vec![120u8; 8 * 4 * 3]).unwrap();
+    craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap()
+}
+
+/// Images added to page 1 of the active document.
+fn added_on_first_page(app: &PdfCraftApp) -> usize {
+    let (_, id) = app.active_ids().unwrap();
+    app.session.get(id).unwrap().added().iter().filter(|a| a.page == 0).count()
+}
+
+#[test]
+fn add_image_takes_a_picture_the_browser_hands_over() {
+    // The web's picker answers with the file's bytes, not a path.
+    let mut h = harness(&[1]);
+    h.state_mut().add_image_dialog();
+    h.steps(2);
+    assert_eq!(added_on_first_page(h.state()), 0, "nothing is added until the pick arrives");
+    h.answer(Picked::Contents(vec![("grey.png".into(), png())]));
+    assert_eq!(added_on_first_page(h.state()), 1, "the picture is placed on the page");
+}
+
+#[test]
+fn add_image_still_reads_a_picked_path() {
+    let dir = scratch("image");
+    let file = dir.join("grey.png");
+    std::fs::write(&file, png()).unwrap();
+    let mut h = harness(&[1]);
+    h.state_mut().add_image_dialog();
+    h.answer(Picked::Paths(vec![file]));
+    assert_eq!(added_on_first_page(h.state()), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A scratch folder for one test, of its own for each call: the tests share one process and run
 /// in parallel, so two that picked the same name would delete each other's folder (#4186).
 fn scratch(name: &str) -> std::path::PathBuf {
