@@ -1155,7 +1155,12 @@ impl PdfCraftApp {
     }
 
     /// Whether tab `index` has work that isn't saved: edits, or form typing not committed yet.
+    /// While editing together the room keeps every change it took and saves them itself, so the
+    /// document's edits don't count; typing still waiting to go to the room does.
     pub(crate) fn has_unsaved_work(&self, index: usize) -> bool {
+        if self.live.is_some() {
+            return self.live_typing.waiting.is_some() || self.has_unsaved_typing(index);
+        }
         self.views.get(index).and_then(|v| self.session.get(v.id)).is_some_and(|doc| doc.dirty) || self.has_unsaved_typing(index)
     }
 
