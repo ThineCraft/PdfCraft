@@ -6,7 +6,7 @@ use std::sync::Arc;
 use collab_core::ids::Seq;
 use collab_live::client::{Effect, EntryView, LiveEditor, Stamp as RoomStamp};
 use pdfcraft_cos::Document;
-use pdfcraft_engine::{Edit, NewAnnotation, OverlayLook, Session, Shape, SignOptions, SignatureStatus, Style};
+use pdfcraft_engine::{Changes, Edit, NewAnnotation, OverlayLook, Protection, Session, Shape, SignOptions, SignatureStatus, Style};
 use pdfcraft_live::checkpoint::{CheckpointOut, MAX_SESSION_DATA, fingerprint, write_checkpoint};
 use pdfcraft_live::editor::{PdfLiveEditor, Undo};
 use pdfcraft_sign::{Certificate, DigitalId, Name, PrivateKey, Time};
@@ -353,4 +353,70 @@ fn fingerprint_matches_across_editors() {
     log.0.push((1, ann.prepare(note(0, "Only Ann applies this")).unwrap().payload));
     log.apply_from(from, &mut ann, 1);
     assert_ne!(fingerprint(&ann.snapshot()), fingerprint(&ben.snapshot()), "a different state fingerprints differently");
+}
+
+/// A PDF of our own with only an owner password, made here: it opens without asking, and a save
+/// of it encrypts every string, which reads back spelled in hexadecimal.
+fn restricted() -> Arc<Vec<u8>> {
+    let mut session = Session::new().with_clock(|| CLOCK);
+    let plain = session.create_from_text("Minutes", "The secret word is pelican. Nothing else.").unwrap();
+    let doc = session.open_new("restricted.pdf", plain).unwrap();
+    let protection = Protection { permissions_password: Some("test-owner".into()), changes: Changes::AnyExceptExtract, ..Protection::default() };
+    session.apply(doc, Edit::Protect(protection)).unwrap();
+    let bytes = session.save_bytes(doc).unwrap();
+    assert!(Document::open(bytes.clone()).unwrap().security().is_some(), "the base is encrypted");
+    bytes
+}
+
+fn join(checkpoint: &CheckpointOut, participant: u32) -> PdfLiveEditor {
+    let session = Session::new().with_clock(|| CLOCK);
+    let bytes = Arc::new(checkpoint.bytes.clone());
+    let mut late = PdfLiveEditor::open_checkpoint(session, "room.pdf", bytes, &checkpoint.session_data, "doc").unwrap();
+    late.set_participant(ParticipantNo(participant));
+    late.set_now(1_800_000_000);
+    late
+}
+
+/// One who kept editing and one who joined from a checkpoint hold the same strings spelled
+/// differently, above all in an encrypted file: they still agree and write the same bytes,
+/// before and after a redaction rewrites the file.
+#[test]
+fn a_newcomer_to_an_encrypted_file_agrees_with_those_already_there() {
+    let base = restricted();
+    let mut ann = editor(&base, 1);
+    assert_eq!(ann.read_only(), None);
+    let mut log = Log::default();
+    log.0.push((1, ann.prepare(note(0, "Plain words ) ( \\ and a\ttab")).unwrap().payload));
+    log.apply_from(0, &mut ann, 1);
+    log.0.push((1, ann.prepare(note(0, "Ελληνικά, 日本語")).unwrap().payload));
+    log.apply_from(1, &mut ann, 1);
+    let mut cara = join(&checkpoint(&ann, &log, false), 3);
+    let alike = |ann: &PdfLiveEditor, cara: &PdfLiveEditor, log: &Log, when: &str| {
+        assert_eq!(fingerprint(&cara.snapshot()), fingerprint(&ann.snapshot()), "{when}: fingerprints");
+        let (a, c) = (checkpoint(ann, log, false), checkpoint(cara, log, false));
+        assert!(a.bytes == c.bytes, "{when}: the same file");
+        assert_eq!(a.session_data, c.session_data, "{when}");
+    };
+    alike(&ann, &cara, &log, "just joined");
+
+    log.0.push((3, cara.prepare(note(0, "From Cara")).unwrap().payload));
+    log.apply_from(2, &mut ann, 1);
+    log.apply_from(2, &mut cara, 3);
+    alike(&ann, &cara, &log, "after an entry");
+
+    let shape =
+        Shape::Redact { quads: vec![[0.0, 792.0, 612.0, 792.0, 0.0, 700.0, 612.0, 700.0]], overlay: String::new(), look: OverlayLook::default() };
+    let style = Style::default_for(&shape);
+    let mark = Edit::AddAnnotation(NewAnnotation { page: 0, style, shape, contents: String::new(), author: "Ann".into() });
+    for edit in [mark, Edit::ApplyRedactions { pages: None }] {
+        let from = log.0.len();
+        log.0.push((1, ann.prepare(edit).unwrap().payload));
+        log.apply_from(from, &mut ann, 1);
+        log.apply_from(from, &mut cara, 3);
+    }
+    alike(&ann, &cara, &log, "after a redaction");
+
+    // Someone who joins from the rewrite agrees too, and the rewrite after it is alike.
+    let dan = join(&checkpoint(&ann, &log, false), 4);
+    alike(&ann, &dan, &log, "joined after the redaction");
 }

@@ -1,14 +1,14 @@
 {
   "before_redaction": {
-    "bytes": 104112,
-    "checkpoint": "1be66ac4f9aa2c36f28390372014642f5bd6cf2f2589b0c630efa895bb614aee",
-    "fingerprint": "cba7a752e5f95135f980169e39f91b5955519589978b06e832708f0540b728a0",
-    "session_data": "0f7a2c3b2f484d65911660fdbee04e34a72abd68a5ce2229840d6fe2eebfe84c"
+    "bytes": 104955,
+    "checkpoint": "2dd4a8f8768ad5e46af59e9a827cecc3a1ea4b1a3966a291de106459f262ee5e",
+    "fingerprint": "3c5b62d06e43817fa044f3d32cc4f34810f7d1ea953b9d5fdf66709d401c5a90",
+    "session_data": "c84c94a3c5db17c5b76782784060aee106429716b0585cbd617ecff759498ec6"
   },
   "end": {
-    "bytes": 90364,
-    "checkpoint": "d8309dc97e487efcd94e7d2f043415ddf0edc36129c7649fe4b8fd3931c6d4d0",
-    "fingerprint": "817b737e0ebe5439176123873098296cb6adfbcbbe20f3f851aead887761e75d",
-    "session_data": "74fd7f958f1d1622d88a13646188bc96f94ab693096340ccc470590282ace79d"
+    "bytes": 90790,
+    "checkpoint": "ab6431ccf532a3c2ba5191172f691161b2f26b85416365c6962f831e1cf51cff",
+    "fingerprint": "80c7977d5a69abd6c202d33b7b9b6ad1c97fff15bc8e7bc32412bece6e7724a5",
+    "session_data": "c533cbb413e88b6c29bffb3dac710829d85b803c4259f260ce57e81d5c95dd18"
   }
 }

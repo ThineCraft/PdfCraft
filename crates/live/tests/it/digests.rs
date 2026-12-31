@@ -252,6 +252,8 @@ fn record(setup: Setup) -> Recorded {
     room.annotate(1, 1, Shape::Polygon { vertices: vec![[90.1, 90.3], [210.7, 101.9], [180.3, 222.2], [95.5, 180.1]], cloud: true }, "cloud");
     room.annotate(0, 1, Shape::Line { from: [300.1, 300.2], to: [433.7, 391.3], start: LineEnding::None, end: LineEnding::OpenArrow }, "arrow");
     room.annotate(1, 1, Shape::Stamp { rect: [320.3, 600.9, 480.1, 650.7], stamp: StampKind::Approved, by: None }, "");
+    // Characters a literal string escapes, and parentheses that do not pair.
+    room.annotate(0, 1, Shape::Note { at: [400.5, 100.5], icon: NoteIcon::Help }, "1) first ((( \\ back\\slash\ttab\nline\r\u{8}\u{c}\u{0}");
     for (me, kind, points) in [
         (0, Kind::Distance, vec![[100.3, 200.7], [333.3, 277.1]]),
         (1, Kind::Area, vec![[300.1, 100.2], [401.7, 111.3], [377.9, 199.9], [311.3, 166.6]]),

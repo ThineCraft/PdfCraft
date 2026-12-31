@@ -1,5 +1,5 @@
 use collab_live::ids::LiveId;
-use pdfcraft_cos::{Dict, Document, ObjRef, Object, Stream};
+use pdfcraft_cos::{Dict, Document, ObjRef, Object, PdfString, Stream};
 use pdfcraft_live::body::{Body, BodyError, INLINE_STREAM_MAX, decode, encode, sha256};
 use pdfcraft_live::ids::IdTable;
 
@@ -79,4 +79,26 @@ fn bodies_are_strict() {
     stream.insert("surprise".into(), serde_json::Value::Bool(true));
     assert!(serde_json::from_value::<Body>(json).is_err(), "unknown keys are refused");
     assert!(serde_json::from_str::<Body>(r#"{"nonsense":1}"#).is_err());
+}
+
+/// The rule two editors are compared by: how a string is spelled is not part of what it says. A
+/// save chooses the spelling, so one who opened the file holds hexadecimal where one who kept
+/// editing holds literal. The body sent to others still carries it.
+#[test]
+fn spelling_is_not_compared() {
+    let ids = IdTable::from_base(&Document::new_empty());
+    let holding = |bytes: &[u8], hex: bool| {
+        let string = || Object::String(PdfString { bytes: bytes.to_vec(), hex });
+        let mut dict = Dict::new();
+        dict.set(b"T".to_vec(), Object::Array(vec![string()]));
+        Object::Array(vec![string(), Object::Dict(dict.clone()), Object::Stream(Stream::from_raw(dict, b"data".to_vec()))])
+    };
+    // UTF-16 text, and ASCII with escapes and unbalanced parentheses.
+    for bytes in [&[0xFE, 0xFF, 0x03, 0x95][..], b"a ) ( ( \\ \t\n"] {
+        let (literal, hex) = (encode(&holding(bytes, false), &ids).unwrap(), encode(&holding(bytes, true), &ids).unwrap());
+        assert_ne!(literal, hex, "an entry keeps the spelling");
+        assert_eq!(literal.unspelled(), hex.unspelled());
+    }
+    let other = encode(&holding(b"b", true), &ids).unwrap();
+    assert_ne!(other.unspelled(), encode(&holding(b"a", false), &ids).unwrap().unspelled(), "different text still differs");
 }

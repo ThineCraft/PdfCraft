@@ -17,13 +17,13 @@ use std::sync::Arc;
 use collab_core::ids::Seq;
 use collab_live::client::Stamp;
 use collab_live::ids::LiveId;
-use pdfcraft_cos::{Document, Object, PdfString, SaveOptions, pdf_date, reachable_objects, write_full, write_incremental};
+use pdfcraft_cos::{Document, ObjRef, Object, PdfString, SaveOptions, pdf_date, reachable_objects, write_full, write_incremental};
 use protocol::live::ParticipantNo;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::apply::{Versions, is_saved_index};
-use crate::body::{encode, sha256};
+use crate::body::{Body, encode, sha256};
 use crate::editor::{Restored, Snapshot};
 use crate::entry::{FORMAT, Target, Version};
 use crate::holds::{Holder, Holds};
@@ -113,6 +113,9 @@ pub fn write_checkpoint(state: &Snapshot, at: Seq, stamp: Stamp, full: bool) -> 
     let (bytes, ids, base_len) = if rewrite {
         let mut doc = objects.clone();
         set_id(&mut doc, &entropy);
+        if doc.security().is_some() {
+            spell_strings_alike(&mut doc);
+        }
         keep_unlinked(&mut doc, state).map_err(write)?;
         let bytes = write_full(&doc, &opts(true)).map_err(write)?;
         let written = Document::open(Arc::new(bytes.clone())).map_err(write)?;
@@ -192,7 +195,7 @@ pub(crate) fn read_session_data(bytes: &Arc<Vec<u8>>, session_data: &[u8]) -> Re
 }
 
 /// The digest editors compare to know they agree: every object changed since the base, by
-/// identity, with its version and canonical body, and every object removed. An object nothing
+/// identity, with its version and canonical body (strings however spelled), and every object removed. An object nothing
 /// refers to any more counts as absent, as a full rewrite leaves it out.
 pub fn fingerprint(state: &Snapshot) -> [u8; 32] {
     let reachable = state.objects.as_ref().and_then(linked_objects).unwrap_or_default();
@@ -200,7 +203,7 @@ pub fn fingerprint(state: &Snapshot) -> [u8; 32] {
     for (id, version) in &state.versions.of {
         let object =
             state.ids.num_of(*id).filter(|r| reachable.contains(&r.num)).zip(state.objects.as_ref()).and_then(|(r, doc)| doc.try_get(r.num).ok());
-        let body = object.and_then(|o| encode(&o, &state.ids).ok());
+        let body = object.and_then(|o| encode(&o, &state.ids).ok()).map(Body::unspelled);
         let item = serde_json::to_vec(&(id, version, body)).unwrap_or_default();
 
         out.extend_from_slice(&(item.len() as u64).to_be_bytes());
@@ -213,6 +216,33 @@ pub fn fingerprint(state: &Snapshot) -> [u8; 32] {
     sha256(&out)
 }
 
+/// Spell every string of the encrypted `doc` in hexadecimal before a full rewrite. A save
+/// encrypts each string of an object standing alone, which spells it in hexadecimal, but not
+/// those of the objects it packs into object streams: they keep the spelling the editor holds,
+/// which differs between one that kept editing and one that opened a save.
+fn spell_strings_alike(doc: &mut Document) {
+    for num in doc.object_numbers() {
+        let Ok(object) = doc.try_get(num) else { continue };
+        let mut spelled = (*object).clone();
+        if spell_in_hex(&mut spelled) {
+            doc.set(ObjRef::new(num, doc.generation(num)), spelled);
+        }
+    }
+}
+
+/// Spell the strings in `object` in hexadecimal; whether any was spelled otherwise.
+fn spell_in_hex(object: &mut Object) -> bool {
+    let dict = match object {
+        Object::String(string) => return !std::mem::replace(&mut string.hex, true),
+        Object::Array(items) => return items.iter_mut().fold(false, |changed, item| spell_in_hex(item) | changed),
+        Object::Dict(dict) => dict,
+        Object::Stream(stream) => &mut stream.dict,
+        _ => return false,
+    };
+    let keys: Vec<_> = dict.iter().map(|(key, _)| key.clone()).collect();
+    keys.iter().fold(false, |changed, key| dict.get_mut(key).is_some_and(spell_in_hex) | changed)
+}
+
 /// The trailer entry that keeps, in a rewrite, the objects the log changed that nothing refers to
 /// now (an Undo took them out of their lists): a Redo may refer to them again, in every editor,
 /// including one that joins from the rewrite (review I7).
@@ -223,7 +253,7 @@ const KEPT_KEY: &[u8] = b"PdfCraftKept";
 fn keep_unlinked(doc: &mut Document, state: &Snapshot) -> Result<(), pdfcraft_cos::CosError> {
     doc.trailer_mut().remove(KEPT_KEY);
     let reachable = reachable_objects(doc)?;
-    let mut kept: Vec<pdfcraft_cos::ObjRef> = state
+    let mut kept: Vec<ObjRef> = state
         .versions
         .of
         .keys()
@@ -261,7 +291,7 @@ fn without_saved_index(objects: &Document, base: &Document) -> Document {
     out.trailer_mut().set(b"Size".to_vec(), Object::Int(i64::from(size)));
     for num in objects.object_numbers() {
         if is_saved_index(objects, num, size) {
-            out.free(pdfcraft_cos::ObjRef::new(num, objects.generation(num)));
+            out.free(ObjRef::new(num, objects.generation(num)));
         }
     }
     out
