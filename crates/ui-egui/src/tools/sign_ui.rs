@@ -515,6 +515,9 @@ impl PdfCraftApp {
             }
             // The form's preSign step (run when signing began) is signed with it; if signing fails
             // the step stays pending, and is taken back if signing ends without a signature.
+            if let Some(why) = app.write_refusal(&path) {
+                return Err(why);
+            }
             let field = opts.field.clone();
             let pending = app.presign.take();
             let signed = match app.session.sign(doc_id, &id, opts) {

@@ -259,7 +259,9 @@ impl PdfCraftApp {
         };
         let hotbar = settings::Hotbar { tools: Some(self.hotbar.tools.clone()) };
         // Kept only while the preference is on.
-        let session = settings::Session { last_session: self.reopen_last_session.then(|| json_text(&self.session_to_save())).flatten() };
+        // A live file's window leaves the list the ordinary windows saved as it was.
+        let windows = || if self.live_window { json_text(&self.last_session) } else { json_text(&self.session_to_save()) };
+        let session = settings::Session { last_session: self.reopen_last_session.then(windows).flatten() };
         PdfCraftSettings { layout, print, behavior, view, comment, signature, dock, recent, hotbar, session }
     }
 

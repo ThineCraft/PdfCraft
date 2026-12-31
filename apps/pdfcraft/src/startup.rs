@@ -19,6 +19,9 @@ pub(super) struct Arguments {
     pub two_paged: bool,
     pub version: bool,
     pub help: bool,
+    /// `--sharecraft <address>`: open the one file live; empty when no address followed.
+    #[cfg(feature = "thinecraft-bundle")]
+    pub sharecraft: Option<String>,
 }
 
 impl Arguments {
@@ -33,7 +36,7 @@ impl Arguments {
     /// file, names that start with `-` included. Options before it work as usual.
     pub fn parse(args: impl IntoIterator<Item = String>) -> Self {
         let mut parsed = Self::default();
-        let mut args = args.into_iter();
+        let mut args = args.into_iter().peekable();
         while let Some(a) = args.next() {
             match a.as_str() {
                 "--" => {
@@ -48,6 +51,9 @@ impl Arguments {
                     parsed.help = true;
                     break;
                 }
+                // DriveCraft's launch form. Only before `--`: after it everything is a file.
+                #[cfg(feature = "thinecraft-bundle")]
+                "--sharecraft" => parsed.sharecraft = Some(args.next_if(|v| !v.starts_with("--")).unwrap_or_default()),
                 "--control" => parsed.control_port = args.next(),
                 "--control-token" => parsed.control_token = args.next(),
                 "--control-token-file" => parsed.control_token_file = args.next(),
@@ -86,11 +92,17 @@ pub(super) fn open_files(app: &mut PdfCraftApp, files: &[String], two_paged: boo
 /// An app on an in-memory host whose jobs run inline, so an open has finished when it returns.
 #[cfg(test)]
 pub(crate) fn test_app() -> PdfCraftApp {
+    test_app_with(std::sync::Arc::new(craft::host::NoPickFiles::default()))
+}
+
+/// [`test_app`] whose file service is `files`.
+#[cfg(test)]
+pub(crate) fn test_app_with(files: std::sync::Arc<dyn craft::host::Files>) -> PdfCraftApp {
     use craft::host::{AppInfo, Host, InlineJobs, Wake};
     use craft::platform::clipboard::{Clipboard, SystemClipboard};
     use craft::platform::open::FileIntake;
     use craft::platform::watch::FileWatch;
-    let host = Host::builder(AppInfo { id: "pdfcraft", name: "PdfCraft", version: "0" }).jobs(std::sync::Arc::new(InlineJobs)).build();
+    let host = Host::builder(AppInfo { id: "pdfcraft", name: "PdfCraft", version: "0" }).jobs(std::sync::Arc::new(InlineJobs)).files(files).build();
     let clipboard = Clipboard::new(SystemClipboard::new());
     let services = pdfcraft_ui_egui::AppServices::new(
         Wake::none(),
@@ -156,6 +168,22 @@ mod tests {
         // the delimiter does not swallow the next argument
         let none = parse(&["--"]);
         assert!(none.files.is_empty() && none.options.is_empty());
+    }
+
+    #[cfg(feature = "thinecraft-bundle")]
+    #[test]
+    fn sharecraft_address_is_parsed_before_double_dash() {
+        let address = |args: &[&str]| parse(args).sharecraft;
+        let parsed = parse(&["--sharecraft", "https://s/l/i", "--", "a.pdf"]);
+        assert_eq!(parsed.sharecraft.as_deref(), Some("https://s/l/i"));
+        assert_eq!(parsed.files, ["a.pdf"]);
+        assert!(parsed.options.is_empty());
+        assert_eq!(address(&["--", "--sharecraft", "https://s/l/i"]), None, "after `--` it is a file");
+        // No address is told apart from no option, and `--` is not taken for one.
+        let none = parse(&["--sharecraft", "--", "a.pdf"]);
+        assert_eq!((none.sharecraft.as_deref(), none.files), (Some(""), vec!["a.pdf".to_string()]));
+        assert_eq!(address(&["--sharecraft"]).as_deref(), Some(""));
+        assert_eq!(address(&["a.pdf"]), None);
     }
 
     #[test]

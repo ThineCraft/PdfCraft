@@ -48,6 +48,9 @@ mod compositor_gpu;
 #[cfg(target_os = "windows")]
 mod desktop_monitors;
 mod launch_profile;
+/// The window of a file opened live from ShareCraft (`--sharecraft`).
+#[cfg(feature = "thinecraft-bundle")]
+mod live;
 mod nightly_session;
 mod process_identity;
 mod profile_root;
@@ -345,6 +348,12 @@ fn main() -> eframe::Result {
     }
     startup.files = rejoin_split_paths(startup.files, |p| std::path::Path::new(p).is_file());
     let may_hand_off = startup.may_hand_off();
+    #[cfg(feature = "thinecraft-bundle")]
+    let sharecraft = startup.sharecraft.take();
+    #[cfg(feature = "thinecraft-bundle")]
+    if sharecraft.as_deref() == Some("") {
+        usage_error("--sharecraft needs a ShareCraft address");
+    }
     let startup::Arguments { files, options, control_port, control_token, control_token_file, create_images, combine, two_paged, .. } = startup;
     // A bad control configuration stops the launch before any window opens.
     // Nightly disables the control server so inherited stable env vars cannot open one.
@@ -383,7 +392,22 @@ fn main() -> eframe::Result {
     let startup_time = std::time::Instant::now();
     startup_stage(startup_time, "claiming application instance");
     let files = single_instance::absolute(&files);
-    let instance = match single_instance::claim(&files, may_hand_off, combine, launch_profile::current().root()) {
+    // A ShareCraft file opened live has a process of its own; a second open of it goes there.
+    #[cfg(feature = "thinecraft-bundle")]
+    let live = live::live_target(sharecraft.filter(|_| !combine && !create_images), &files);
+    #[cfg(feature = "thinecraft-bundle")]
+    let claimed = live::claim_instance(live.as_ref(), &files, may_hand_off, combine, launch_profile::current().root());
+    #[cfg(not(feature = "thinecraft-bundle"))]
+    let claimed = single_instance::claim(&files, may_hand_off, combine, launch_profile::current().root());
+    // A live window holds its one document: no control server, whose commands run as the host's do.
+    #[cfg(feature = "thinecraft-bundle")]
+    let control = if live.is_some() && control.is_some() {
+        log::warn!("live: a ShareCraft window does not start a control server");
+        None
+    } else {
+        control
+    };
+    let instance = match claimed {
         single_instance::Claim::HandedOff => return Ok(()),
         single_instance::Claim::Primary(server) => Some(server),
         single_instance::Claim::Alone => None,
@@ -436,6 +460,8 @@ fn main() -> eframe::Result {
         lang,
         two_paged,
         nightly_watch: nightly_watch.clone(),
+        #[cfg(feature = "thinecraft-bundle")]
+        live,
     };
     // Finder, Open With and the Dock deliver files as Apple events, not arguments; catch the one
     // that launched us as well as later ones. Lives until the event loop returns.
@@ -613,6 +639,9 @@ struct Launch {
     lang: pdfcraft_ui_egui::i18n::Lang,
     two_paged: bool,
     nightly_watch: nightly_session::Shared,
+    /// The ShareCraft file this window holds, when it was opened live.
+    #[cfg(feature = "thinecraft-bundle")]
+    live: Option<live::LiveTarget>,
 }
 
 impl Launch {
@@ -692,6 +721,42 @@ fn set_taskbar_icon(window: &winit::window::Window) {
     }
 }
 
+/// The app with the live file's window state beside it (`--sharecraft`).
+#[cfg(feature = "thinecraft-bundle")]
+struct DesktopShell {
+    app: PdfCraftApp,
+    live: Option<live::LiveHost>,
+}
+
+#[cfg(feature = "thinecraft-bundle")]
+impl eframe::App for DesktopShell {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        eframe::App::raw_input_hook(&mut self.app, ctx, raw);
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        eframe::App::save(&mut self.app, storage);
+    }
+
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        if let Some(live) = &mut self.live {
+            live.give_up_claim();
+        }
+        eframe::App::on_exit(&mut self.app, gl);
+    }
+
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if let Some(live) = &mut self.live {
+            live.pump(&mut self.app, ctx);
+        }
+        eframe::App::logic(&mut self.app, ctx, frame);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        eframe::App::ui(&mut self.app, ui, frame);
+    }
+}
+
 /// Build the [`eframe::AppCreator`] closure that initializes [`PdfCraftApp`] once the window and renderer are ready.
 fn app_creator<'a>(
     launch: Launch,
@@ -699,8 +764,11 @@ fn app_creator<'a>(
     instance: Option<&'a single_instance::Server>,
     #[cfg(target_os = "macos")] apple_events: &'a apple_events::AppleEvents,
 ) -> eframe::AppCreator<'a> {
-    let Launch { startup_time, files, options, control, create_images, combine, frame, requires_native_frame, lang, two_paged, nightly_watch } =
-        launch;
+    #[cfg(feature = "thinecraft-bundle")]
+    let live = launch.live.clone();
+    let Launch {
+        startup_time, files, options, control, create_images, combine, frame, requires_native_frame, lang, two_paged, nightly_watch, ..
+    } = launch;
     // Whether the app's own bar is the title bar, so the window is undecorated.
     #[cfg(target_os = "windows")]
     let integrated = !matches!(frame.frame, craft::window::policy::Frame::Native);
@@ -781,8 +849,14 @@ fn app_creator<'a>(
             launched_control = Some(listening.addr.port());
             app.attach_control(craft::automation::ControlChannel::new(requests), Some(listening));
         }
-        // A nightly lets no agents into the window, nor does a run without a settings folder.
+        // A nightly lets no agents into the window, nor does a run without a settings folder, nor
+        // a live file's window.
+        #[cfg(feature = "thinecraft-bundle")]
+        let live_window = live.is_some();
+        #[cfg(not(feature = "thinecraft-bundle"))]
+        let live_window = false;
         if !is_nightly()
+            && !live_window
             && let Some(dir) = settings_dir()
         {
             app.with_agents(agents_link(&cc.egui_ctx, dir, control.is_some().then_some(launched_control)));
@@ -819,7 +893,22 @@ fn app_creator<'a>(
         }
         startup_stage(startup_time, "restoring session and opening requested documents");
         let defer_layout = two_paged && !files.is_empty() && !create_images;
-        if create_images {
+        // The live file alone, locked; a room is joined into it. Every other window keeps clear
+        // of files that are live.
+        #[cfg(feature = "thinecraft-bundle")]
+        let live = {
+            let root = launch_profile::current().root();
+            match &live {
+                Some(target) => Some(live::LiveHost::open(&mut app, &target.path, two_paged, instance, root)),
+                None => {
+                    live::guard_live_files(&mut app, root);
+                    None
+                }
+            }
+        };
+        if live_window {
+            // Opened above.
+        } else if create_images {
             if let Err(e) = app.begin_image_import_paths(&cc.egui_ctx, &files) {
                 app.notify(e);
             }
@@ -840,6 +929,8 @@ fn app_creator<'a>(
         }
         startup_stage(startup_time, "entering UI event loop");
         app.startup_time = Some(startup_time);
+        #[cfg(feature = "thinecraft-bundle")]
+        let app = DesktopShell { app, live };
         Ok(Box::new(app))
     })
 }

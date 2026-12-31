@@ -23,10 +23,22 @@
 //! starts a window of its own, as before. macOS keeps its current behaviour (it already routes
 //! Finder opens to the running app through Apple events).
 //!
+//! In the ThineCraft bundle a file opened live from ShareCraft (`--sharecraft`) has a process of
+//! its own ([`claim_live`]): its socket is named after the file's address, it opens nothing it is
+//! handed, and a second open of the same file only brings its window forward. The live process
+//! also listens on a socket named after its local copy's canonical path: an ordinary launch of
+//! that one file is handed to the live window, and an ordinary window asks it forward rather than
+//! open the file ([`bring_live_forward`]) and writes nothing over it ([`held_live`]). A live window
+//! that will never join its room gives both sockets up ([`Server::releaser`]).
+//!
 //! On Windows the socket comes from `uds_windows`, already in the lockfile through zbus: `std` has
 //! no Unix sockets on Windows, and calling Winsock directly would need `unsafe`, which the
 //! workspace forbids.
 
+#[cfg(feature = "thinecraft-bundle")]
+use std::path::{Path, PathBuf};
+#[cfg(feature = "thinecraft-bundle")]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
 use std::time::Duration;
@@ -69,6 +81,39 @@ pub struct Server {
     ctx: Arc<OnceLock<egui::Context>>,
     /// Handed out once by [`Server::connect`].
     intake: Mutex<Option<FileIntake>>,
+    /// Set in a live window when its file is opened again.
+    #[cfg(feature = "thinecraft-bundle")]
+    asked: Arc<AtomicBool>,
+    /// Where it listens.
+    #[cfg(feature = "thinecraft-bundle")]
+    sockets: Vec<PathBuf>,
+}
+
+/// Where the accept thread puts what a launch asks.
+#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+#[derive(Clone)]
+enum Sink {
+    /// An ordinary window: the files go to its intake.
+    Files(IntakeSender),
+    /// A live window opens nothing it is handed; it only comes forward.
+    #[cfg(feature = "thinecraft-bundle")]
+    Live { asked: Arc<AtomicBool>, ctx: Arc<OnceLock<egui::Context>> },
+}
+
+#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+impl Sink {
+    fn take(&self, paths: Vec<String>, combine: bool) {
+        match self {
+            Self::Files(sender) => deliver(sender, paths, combine),
+            #[cfg(feature = "thinecraft-bundle")]
+            Self::Live { asked, ctx } => {
+                asked.store(true, Ordering::SeqCst);
+                if let Some(ctx) = ctx.get() {
+                    ctx.request_repaint();
+                }
+            }
+        }
+    }
 }
 
 impl Server {
@@ -82,7 +127,58 @@ impl Server {
             }
         });
         let (intake, sender) = FileIntake::new(wake);
-        Self { sender, ctx, intake: Mutex::new(Some(intake)) }
+        Self {
+            sender,
+            ctx,
+            intake: Mutex::new(Some(intake)),
+            #[cfg(feature = "thinecraft-bundle")]
+            asked: Arc::default(),
+            #[cfg(feature = "thinecraft-bundle")]
+            sockets: Vec::new(),
+        }
+    }
+
+    /// For a live window: the flag set when its file is opened again (the window given to
+    /// [`Server::connect`] is woken then).
+    #[cfg(feature = "thinecraft-bundle")]
+    pub fn asked_forward(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.asked)
+    }
+
+    /// What gives the claim up: the sockets are removed, so no later launch or window reaches this
+    /// one, and the next to claim the same names listens in its place.
+    #[cfg(feature = "thinecraft-bundle")]
+    pub fn releaser(&self) -> impl FnOnce() + 'static {
+        let sockets = self.sockets.clone();
+        move || {
+            #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+            for socket in sockets {
+                // In turn with launches that are claiming it now.
+                let _election = election(&socket);
+                if let Err(e) = std::fs::remove_file(&socket) {
+                    log::warn!("single instance: couldn't give the claim up ({e})");
+                }
+            }
+            #[cfg(not(any(windows, all(unix, not(target_os = "macos")))))]
+            drop(sockets);
+        }
+    }
+
+    /// Listens at `path` too, as the same live window. Best effort.
+    #[cfg(all(feature = "thinecraft-bundle", any(windows, all(unix, not(target_os = "macos")))))]
+    fn also_listen(&mut self, path: &Path) {
+        let _election = election(path);
+        if UnixStream::connect(path).is_ok() {
+            log::warn!("single instance: another window holds this claim");
+            return;
+        }
+        // Left by a PdfCraft that didn't exit cleanly; a failure shows in the bind.
+        let _ = std::fs::remove_file(path);
+        let sink = Sink::Live { asked: Arc::clone(&self.asked), ctx: Arc::clone(&self.ctx) };
+        match UnixListener::bind(path).and_then(|listener| listen(listener, sink)) {
+            Ok(()) => self.sockets.push(path.to_path_buf()),
+            Err(e) => log::warn!("single instance: can't listen at {} ({e})", path.display()),
+        }
     }
 
     /// The intake the UI drains every frame. Files that arrived before the window existed are in
@@ -163,7 +259,7 @@ pub fn claim(files: &[String], may_hand_off: bool, combine: bool, profile_root: 
     #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
     {
         match socket_path(profile_root) {
-            Some(path) => claim_at(&path, files, may_hand_off, combine),
+            Some(path) => claim_ordinary_at(&path, files, may_hand_off, combine),
             None => Claim::Alone,
         }
     }
@@ -172,6 +268,120 @@ pub fn claim(files: &[String], may_hand_off: bool, combine: bool, profile_root: 
         let _ = (files, may_hand_off, combine, profile_root);
         Claim::Alone
     }
+}
+
+/// [`claim`] for a file opened live from ShareCraft: a window of its own, on a socket named after
+/// the ShareCraft `address`, and on one named after `local`, its copy on this computer. `files`
+/// are what a second open hands over.
+#[cfg(feature = "thinecraft-bundle")]
+pub fn claim_live(address: &str, local: &Path, files: &[String], profile_root: Option<&Path>) -> Claim {
+    #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+    {
+        match socket_path(profile_root) {
+            Some(path) => claim_live_at(&path, address, local, files),
+            None => Claim::Alone,
+        }
+    }
+    #[cfg(not(any(windows, all(unix, not(target_os = "macos")))))]
+    {
+        let _ = (address, local, files, profile_root);
+        Claim::Alone
+    }
+}
+
+/// Whether a live window holds `file`; it is then asked to come forward.
+#[cfg(feature = "thinecraft-bundle")]
+pub fn bring_live_forward(file: &Path, profile_root: Option<&Path>) -> bool {
+    #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+    {
+        socket_path(profile_root).is_some_and(|ordinary| ask_live(&ordinary, file).is_some())
+    }
+    #[cfg(not(any(windows, all(unix, not(target_os = "macos")))))]
+    {
+        let _ = (file, profile_root);
+        false
+    }
+}
+
+/// Whether a live window holds `file`, asking nothing of it: it stays where it is (a connection
+/// with no request on it).
+#[cfg(feature = "thinecraft-bundle")]
+pub fn held_live(file: &Path, profile_root: Option<&Path>) -> bool {
+    #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+    {
+        socket_path(profile_root).is_some_and(|ordinary| UnixStream::connect(path_socket(&ordinary, file)).is_ok())
+    }
+    #[cfg(not(any(windows, all(unix, not(target_os = "macos")))))]
+    {
+        let _ = (file, profile_root);
+        false
+    }
+}
+
+/// Asks the live window holding `file` forward: `None` when no live window holds it.
+#[cfg(all(feature = "thinecraft-bundle", any(windows, all(unix, not(target_os = "macos")))))]
+fn ask_live(ordinary: &Path, file: &Path) -> Option<std::io::Result<()>> {
+    let stream = UnixStream::connect(path_socket(ordinary, file)).ok()?;
+    Some(hand_off(&stream, &[file.to_string_lossy().into_owned()], false))
+}
+
+/// [`claim`] beside the ordinary socket at `ordinary`: a launch of one file that is live goes to
+/// its window. A `--combine` launch only reads the file, so it goes where it always did.
+#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+fn claim_ordinary_at(ordinary: &std::path::Path, files: &[String], may_hand_off: bool, combine: bool) -> Claim {
+    #[cfg(feature = "thinecraft-bundle")]
+    if may_hand_off
+        && !combine
+        && let [file] = files
+    {
+        match ask_live(ordinary, Path::new(file)) {
+            Some(Ok(())) => return Claim::HandedOff,
+            // The window opened instead is refused the file.
+            Some(Err(e)) => log::warn!("couldn't reach the live PdfCraft window ({e})"),
+            None => {}
+        }
+    }
+    claim_at(ordinary, files, may_hand_off, combine)
+}
+
+/// [`claim_live`] beside the ordinary socket at `ordinary`.
+#[cfg(all(feature = "thinecraft-bundle", any(windows, all(unix, not(target_os = "macos")))))]
+fn claim_live_at(ordinary: &Path, address: &str, local: &Path, files: &[String]) -> Claim {
+    let socket = hashed_socket(ordinary, "live", address.as_bytes());
+    let mut claimed = claim_socket(&socket, files, true, false, true);
+    if let Claim::Primary(server) = &mut claimed {
+        server.also_listen(&path_socket(ordinary, local));
+    }
+    claimed
+}
+
+/// The live window's socket for its local copy, the same however `file` is spelled, open
+/// parameters left out.
+#[cfg(all(feature = "thinecraft-bundle", any(windows, all(unix, not(target_os = "macos")))))]
+fn path_socket(ordinary: &Path, file: &Path) -> PathBuf {
+    let text = file.to_string_lossy();
+    let file = match pdfcraft_engine::open_parameters::split(&text, |f| Path::new(f).is_file()) {
+        Some((alone, _)) => PathBuf::from(alone),
+        None => file.to_path_buf(),
+    };
+    // As the file system knows it; a file that is not there is found by its folder and name.
+    let found = file
+        .canonicalize()
+        .ok()
+        .or_else(|| Some(file.parent()?.canonicalize().ok()?.join(file.file_name()?)))
+        .or_else(|| std::path::absolute(&file).ok())
+        .unwrap_or(file);
+    let key = if cfg!(windows) { found.to_string_lossy().to_lowercase().into() } else { found.into_os_string() };
+    hashed_socket(ordinary, "path", key.as_encoded_bytes())
+}
+
+/// A socket beside the ordinary one: its name with `kind` and the FNV-1a hash of `of` (a URL or a
+/// whole path, never a file name) added.
+#[cfg(all(feature = "thinecraft-bundle", any(windows, all(unix, not(target_os = "macos")))))]
+fn hashed_socket(ordinary: &Path, kind: &str, of: &[u8]) -> PathBuf {
+    let hash = of.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3));
+    let stem = ordinary.file_stem().map_or_else(|| "instance".into(), |s| s.to_string_lossy().into_owned());
+    ordinary.with_file_name(format!("{stem}-{kind}-{hash:016x}.sock"))
 }
 
 /// The socket in `%LOCALAPPDATA%\PdfCraft` (beside the crash-recovery folder), or inside the
@@ -270,6 +480,12 @@ fn election(socket: &std::path::Path) -> Option<std::fs::File> {
 /// [`claim`] with the socket at `path`.
 #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
 fn claim_at(path: &std::path::Path, files: &[String], may_hand_off: bool, combine: bool) -> Claim {
+    claim_socket(path, files, may_hand_off, combine, false)
+}
+
+/// [`claim_at`]; `live` makes a server this launch starts a live window's.
+#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+fn claim_socket(path: &std::path::Path, files: &[String], may_hand_off: bool, combine: bool, live: bool) -> Claim {
     // Released when this function returns: by then this launch listens, or has handed over.
     let _election = election(path);
     // Two launches can start together: the one that loses the race to bind hands over to the
@@ -310,7 +526,7 @@ fn claim_at(path: &std::path::Path, files: &[String], may_hand_off: bool, combin
             let _ = std::fs::create_dir_all(dir);
         }
         match UnixListener::bind(path) {
-            Ok(listener) => return serve(listener),
+            Ok(listener) => return serve(listener, path, live),
             // Another launch bound it first: hand over to that one on the next round.
             Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => continue,
             // Older Windows, a path too long for a socket address, a file system without socket
@@ -339,21 +555,18 @@ fn hand_off(stream: &UnixStream, files: &[String], combine: bool) -> std::io::Re
 
 /// Accept launches on a background thread for as long as the process runs.
 #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
-fn serve(listener: UnixListener) -> Claim {
-    let server = Server::new();
-    let sender = server.sender.clone();
-    let started = std::thread::Builder::new().name("single-instance".into()).spawn(move || {
-        for stream in listener.incoming() {
-            let result = stream.and_then(|s| receive(&s, &sender));
-            if let Err(e) = result {
-                log::warn!("single instance: a launch's request failed ({e})");
-                // Don't spin if accepting keeps failing.
-                std::thread::sleep(Duration::from_millis(100));
-            }
-        }
-    });
-    match started {
-        Ok(_) => Claim::Primary(server),
+fn serve(listener: UnixListener, path: &std::path::Path, live: bool) -> Claim {
+    #[cfg(not(feature = "thinecraft-bundle"))]
+    let _ = (path, live);
+    #[cfg_attr(not(feature = "thinecraft-bundle"), expect(unused_mut))]
+    let mut server = Server::new();
+    #[cfg(feature = "thinecraft-bundle")]
+    server.sockets.push(path.to_path_buf());
+    let sink = Sink::Files(server.sender.clone());
+    #[cfg(feature = "thinecraft-bundle")]
+    let sink = if live { Sink::Live { asked: Arc::clone(&server.asked), ctx: Arc::clone(&server.ctx) } } else { sink };
+    match listen(listener, sink) {
+        Ok(()) => Claim::Primary(server),
         Err(e) => {
             log::warn!("single instance off: no listener thread ({e})");
             Claim::Alone
@@ -361,9 +574,25 @@ fn serve(listener: UnixListener) -> Claim {
     }
 }
 
+/// The accept thread of one socket.
+#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+fn listen(listener: UnixListener, sink: Sink) -> std::io::Result<()> {
+    std::thread::Builder::new().name("single-instance".into()).spawn(move || {
+        for stream in listener.incoming() {
+            let result = stream.and_then(|s| receive(&s, &sink));
+            if let Err(e) = result {
+                log::warn!("single instance: a launch's request failed ({e})");
+                // Don't spin if accepting keeps failing.
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    })?;
+    Ok(())
+}
+
 /// Read one launch's request, queue its files and confirm.
 #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
-fn receive(stream: &UnixStream, sender: &IntakeSender) -> std::io::Result<()> {
+fn receive(stream: &UnixStream, sink: &Sink) -> std::io::Result<()> {
     use std::io::{BufRead, Read, Write};
     stream.set_read_timeout(Some(TIMEOUT))?;
     stream.set_write_timeout(Some(TIMEOUT))?;
@@ -374,7 +603,7 @@ fn receive(stream: &UnixStream, sender: &IntakeSender) -> std::io::Result<()> {
         return Ok(());
     }
     let (paths, combine) = parse_request(&line).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "not an open request"))?;
-    deliver(sender, paths, combine);
+    sink.take(paths, combine);
     let mut writer = stream;
     writer.write_all(b"ok\n")
 }

@@ -37,6 +37,10 @@ impl PdfCraftApp {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn open_resolved_remote_link(&mut self, path: std::path::PathBuf, destination: pdfcraft_render::RemoteDestination) {
+        if let Some(why) = self.open_refusal(&path) {
+            self.notify(why);
+            return;
+        }
         let path = path.to_string_lossy().into_owned();
         let name = std::path::Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.clone());
         // PLAN: `OpenRequest::stamp` becomes `Option<FileStamp>` (pdf-hub-w1, `state.rs`)

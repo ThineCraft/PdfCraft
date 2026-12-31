@@ -138,7 +138,7 @@ impl PdfCraftApp {
 
     /// Whether an open, a prompt or a dialog is under way, whose place a file that arrived on its own
     /// (the host's, the browser's `?file=`) must not take.
-    pub(super) fn open_under_way(&self) -> bool {
+    pub(crate) fn open_under_way(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         let opening = !self.pending_opens.is_empty();
         #[cfg(target_arch = "wasm32")]
@@ -1054,6 +1054,11 @@ impl PdfCraftApp {
         if let Err(refused) = crate::agent_scope::check(std::path::Path::new(path), crate::agent_scope::FileUse::Read) {
             return OpenOutcome::Failed(refused);
         }
+        // A file that is live in another window is that window's alone.
+        if let Some(why) = self.open_refusal(std::path::Path::new(path)) {
+            self.notify(why.clone());
+            return OpenOutcome::Failed(why);
+        }
         // One file, one tab (#2166): a file that is open already comes to the front instead,
         // and the tool it was opened for runs on it. One still being opened is left to that.
         if let Some(i) = self.tab_showing(path) {
@@ -1128,6 +1133,11 @@ impl PdfCraftApp {
     /// Reopen `path` from the last session: shown at `place` once open, and brought to the front only when `front`.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn reopen_path(&mut self, path: &str, place: pdfcraft_render::RemoteDestination, front: bool) {
+        // Not asked for now, so a file that is live elsewhere is left out quietly: asking the open
+        // guard would bring its window forward.
+        if self.write_refusal(std::path::Path::new(path)).is_some() {
+            return;
+        }
         if !matches!(self.open_file_request(path, Some(place), None, None, None), OpenOutcome::Pending) {
             return;
         }

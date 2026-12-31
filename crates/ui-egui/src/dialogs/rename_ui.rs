@@ -177,6 +177,14 @@ impl PdfCraftApp {
 
     fn rename_now(&mut self, id: DocId, typed: &str) {
         let Some(old) = self.session.get(id).and_then(|d| d.path.clone()) else { return };
+        // A rename takes a file away and makes another: neither may be a live one.
+        let from = std::path::Path::new(&old);
+        let to = pdfcraft_engine::rename_target(from, typed).ok().flatten();
+        if let Some(why) = self.write_refusal(from).or_else(|| to.and_then(|to| self.write_refusal(&to))) {
+            let name = self.session.get(id).map(|d| d.name.clone()).unwrap_or_default();
+            self.notify_fmt("Couldn't rename {name}: {e}", &[("name", &name), ("e", &why)]);
+            return;
+        }
         match self.session.rename_file(id, typed) {
             Ok(new) if new != old => {
                 let name = self.session.get(id).map(|d| d.name.clone()).unwrap_or_default();

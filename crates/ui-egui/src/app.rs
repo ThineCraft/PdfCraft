@@ -251,6 +251,8 @@ impl PdfCraftApp {
             let _ = recovery_dir;
             (Vec::new(), Autosave::new(None))
         };
+        let write_guard = crate::file_guard::WriteGuard::default();
+        let host = crate::file_guard::guarded(host, write_guard.clone());
         Self {
             #[cfg(not(target_arch = "wasm32"))]
             // PLAN: assumed open_worker::queue(&Host, Wake) -> JobQueue<u64, ResultKind> (pdf-shell-w13).
@@ -439,6 +441,9 @@ impl PdfCraftApp {
             screen_mode_before_full_screen: Default::default(),
             host_save: None,
             files_locked: false,
+            live_window: false,
+            write_guard,
+            open_guard: None,
             host_intake: None,
             host_files: Default::default(),
             host_doc: None,

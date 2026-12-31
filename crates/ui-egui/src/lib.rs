@@ -101,6 +101,7 @@ mod app;
 pub(crate) mod colour_picker;
 pub mod confined_files;
 pub(crate) mod credits_data;
+pub mod file_guard;
 pub mod fonts;
 mod frame_guard;
 mod hooks;
@@ -594,6 +595,12 @@ pub struct PdfCraftApp {
     /// so does every command that opens, creates or closes no document; the rest are disabled
     /// ([`PdfCraftApp::execute`] too). Off unless the web build is hosted.
     pub files_locked: bool,
+    /// The window of one live file ([PdfCraftApp::lock_live_file]).
+    live_window: bool,
+    /// Asked before a named file is written ([PdfCraftApp::set_file_guards]).
+    write_guard: file_guard::WriteGuard,
+    /// Asked before a file is opened.
+    open_guard: Option<file_guard::FileGuard>,
     /// The host page's own opens (web `?host=parent`), apart from the window's `intake`. Each opens
     /// in front, and the document it becomes is the host's (`host_doc`), the one a hosted save stores.
     pub host_intake: Option<craft::platform::open::FileIntake>,

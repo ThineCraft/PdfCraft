@@ -96,6 +96,10 @@ impl PdfCraftApp {
     fn autosave_pass(&mut self, now: web_time::Instant) {
         #[cfg(not(target_arch = "wasm32"))]
         {
+            // A live file's room keeps it: no copy of it is made here.
+            if self.live_window {
+                return;
+            }
             let Some(store) = self.recovery.clone() else { return };
             let docs: Vec<AutosaveDoc> =
                 self.session.autosave_docs().map(|(id, revision, dirty)| AutosaveDoc { id: id.0, revision, dirty }).collect();
@@ -137,7 +141,8 @@ impl PdfCraftApp {
         self.recovered_paths.remove(&doc);
         self.autosave.forget(doc.0);
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(store) = &self.recovery
+        if !self.live_window
+            && let Some(store) = &self.recovery
             && let Err(e) = store.discard(doc.0)
         {
             log::warn!("couldn't remove a recovery copy: {e}");
@@ -158,7 +163,7 @@ impl PdfCraftApp {
     /// during a hidden `run_logic`, so using it would stall autosave or restart its interval.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn autosave_tick(&mut self, ctx: &egui::Context, now: web_time::Instant) {
-        if self.recovery.is_none() {
+        if self.recovery.is_none() || self.live_window {
             return;
         }
         self.autosave_pass(now);
@@ -201,6 +206,7 @@ impl PdfCraftApp {
         }
         #[cfg(not(target_arch = "wasm32"))]
         if self.password_prompt.is_none()
+            && !self.live_window
             && !self.dialogs.is_open::<RecoveryDialog>()
             && let Some(entry) = self.recovered.first()
         {
@@ -296,7 +302,8 @@ impl PdfCraftApp {
     /// Clean shutdown: documents were saved or discarded, so nothing needs recovering.
     pub fn shutdown_recovery(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
-        if self.first_dirty().is_none()
+        if !self.live_window
+            && self.first_dirty().is_none()
             && let Some(store) = &self.recovery
         {
             for view in &self.views {

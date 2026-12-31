@@ -165,6 +165,13 @@ impl crate::PdfCraftApp {
         if self.live.is_none() {
             return;
         }
+        // In a live file's own window nothing changes a document past the room, whatever path
+        // (a script, a tool) tries to.
+        if self.live_window {
+            for view in &self.views {
+                self.session.set_live_only(view.id, true);
+            }
+        }
         let now = self.live_now();
         if self.live_typing.waiting.is_some() {
             if self.live_typing.throttle.due(now) {
