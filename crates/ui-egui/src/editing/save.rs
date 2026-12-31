@@ -148,6 +148,11 @@ impl PdfCraftApp {
             failed(self, ctx);
             return false;
         }
+        // A live file's window: the room keeps the file, so Save (the menu, Ctrl+S, the close
+        // question) goes there and writes nothing here (D591).
+        if self.live_window && target == SaveTarget::InPlace {
+            return self.save_through_room(ctx, after, failed);
+        }
         // A signature just placed with Fill & Sign is a removable comment unless it is flattened:
         // ask once whether to lock it into the page (#2149). Only while a Fill & Sign mark is still
         // there (undo may have taken it away), and never on a digitally signed document: locking
@@ -184,6 +189,8 @@ impl PdfCraftApp {
         // anyone who can write the recovery folder can name any file there (#3923). An email
         // attachment's temporary copy asks too: that is the flow's own rule.
         let target = if not_delivered || unredacted || self.recovered_paths.contains(&id) { SaveTarget::As } else { target };
+        // In a live file's window Save As writes a copy: the window stays on the live document.
+        let target = if self.live_window && target == SaveTarget::As { SaveTarget::Copy } else { target };
         let pending = PendingSave {
             key: id,
             after: Some(Box::new(after)),
@@ -196,6 +203,41 @@ impl PdfCraftApp {
             browser: None,
         };
         self.start_save(ctx, pending, name, path, saved, target)
+    }
+
+    /// Save in a live file's window ([`crate::live::LiveSave`]): the room stores the document, and
+    /// the local file is never written. `after` runs when every change of this person's can reach
+    /// the room; otherwise the person is told why and `failed` runs.
+    fn save_through_room(
+        &mut self,
+        ctx: &egui::Context,
+        after: impl FnOnce(&mut Self, &egui::Context) + 'static,
+        failed: impl FnOnce(&mut Self, &egui::Context) + 'static,
+    ) -> bool {
+        // Typing still waiting is part of what is saved: it goes to the room first.
+        self.send_waiting_typing();
+        let saved = match &self.live_save {
+            Some(crate::live::LiveSave::Room(save)) => Some(save()),
+            Some(crate::live::LiveSave::Ended) => None,
+            // Not in the room (yet): there is nothing it could store.
+            None => Some(false),
+        };
+        match saved {
+            Some(true) => {
+                after(self, ctx);
+                true
+            }
+            Some(false) => {
+                self.notify_tr(crate::live::NOT_SAVED);
+                failed(self, ctx);
+                false
+            }
+            None => {
+                self.notify_tr(crate::live::NO_LONGER_LIVE);
+                failed(self, ctx);
+                false
+            }
+        }
     }
 
     /// Hands the save to the framework's save flow: the picker, the changed-on-disk question, then the write.
@@ -530,6 +572,12 @@ impl PdfCraftApp {
         // Our own write is not a change on disk to reload (#431), and the flow is free again.
         #[cfg(not(target_arch = "wasm32"))]
         self.save_flow.written(&mut self.watch, id, dest);
+        // A live file's window writes only copies, and its document stays as it is: the room's,
+        // which no save may rebase or rename.
+        if self.live_window {
+            self.notify_fmt("Saved a copy as {name}", &[("name", &short_name(dest))]);
+            return true;
+        }
         if !self.finish_save(ctx, id, bytes, Some(dest_text)) {
             return false;
         }

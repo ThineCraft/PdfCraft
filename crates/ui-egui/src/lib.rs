@@ -578,6 +578,8 @@ pub struct PdfCraftApp {
     /// The live room while the document is edited together: edits, Undo and Redo go through it,
     /// and nothing is saved here (the room keeps the file).
     pub live: Option<Box<dyn crate::live::LiveLink>>,
+    /// How a live file's window saves ([crate::live::LiveSave]); set by its host once in the room.
+    pub live_save: Option<crate::live::LiveSave>,
     /// The clock typing is paced by, in milliseconds, for tests; None reads the real one.
     pub live_now_override: Option<u64>,
     pub(crate) live_typing: crate::live::WaitingTyping,

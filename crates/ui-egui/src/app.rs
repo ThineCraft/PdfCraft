@@ -440,6 +440,7 @@ impl PdfCraftApp {
             screen_mode: Default::default(),
             screen_mode_before_full_screen: Default::default(),
             host_save: None,
+            live_save: None,
             files_locked: false,
             live_window: false,
             write_guard,

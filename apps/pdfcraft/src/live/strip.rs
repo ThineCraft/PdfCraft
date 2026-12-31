@@ -15,7 +15,7 @@ pub const LIVE_VIEW_ONLY: &str = "Live in ShareCraft — view only";
 pub const NOT_LIVE: &str = "Not live: this file is edited one person at a time.";
 pub const RETRYING: &str = "Not connected — trying again.";
 pub const RETRY: &str = "Retry";
-pub const WRONG_VERSION: &str = "This PdfCraft can't join live editing on this server. Install the newer ThineCraft desktop.";
+pub const WRONG_VERSION: &str = "This PdfCraft can’t join live editing on this server. Install the newer ThineCraft desktop.";
 pub const SAVED: &str = "Saved to ShareCraft";
 /// The window was in the room and no longer is: it is out of date and stays read-only.
 pub const ENDED: &str = "No longer live — reopen this file from DriveCraft.";

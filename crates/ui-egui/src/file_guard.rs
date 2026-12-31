@@ -143,6 +143,9 @@ impl PdfCraftApp {
         self.files_locked = true;
         self.live_window = true;
         self.live = Some(link);
+        // Nothing to save until the room's document is shown (`live_save`, `host_doc`).
+        self.live_save = None;
+        self.host_doc = None;
     }
 
     /// Make a window [`Self::lock_live_file`] locked an ordinary one again.
@@ -150,6 +153,8 @@ impl PdfCraftApp {
         self.files_locked = false;
         self.live_window = false;
         self.live = None;
+        self.live_save = None;
+        self.host_doc = None;
         for view in &self.views {
             self.session.set_live_only(view.id, false);
         }

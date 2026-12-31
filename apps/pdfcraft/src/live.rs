@@ -27,7 +27,7 @@ use pdfcraft_engine::{DocId, Edit, Session};
 use pdfcraft_ui_egui::PdfCraftApp;
 use pdfcraft_ui_egui::file_guard::FileGuard;
 use pdfcraft_ui_egui::i18n::t;
-use pdfcraft_ui_egui::live::{HeldMark, LiveLink, LiveRefusal, OtherPlace};
+use pdfcraft_ui_egui::live::{HeldMark, LiveLink, LiveRefusal, LiveSave, NO_LONGER_LIVE, OtherPlace};
 
 use self::pipe::{Address, PassSource};
 pub(crate) use self::room::Connection;
@@ -129,6 +129,8 @@ pub(crate) struct LiveHost {
     settled: bool,
     /// When the window opened: the clock [`Room::pump`] is given counts from it.
     began: Instant,
+    /// The room this window was in is over (its write guard says so).
+    ended: Arc<AtomicBool>,
     /// The clock in tests: milliseconds since the window opened.
     #[cfg(test)]
     clock: Option<Arc<std::sync::atomic::AtomicU64>>,
@@ -155,9 +157,11 @@ impl LiveHost {
     pub fn locked(app: &mut PdfCraftApp, path: &str, two_paged: bool, instance: Option<&Server>, profile_root: Option<&Path>) -> Self {
         // Opened first: a locked window opens nothing.
         crate::startup::open_files(app, &[path.to_string()], two_paged);
-        app.lock_live_file(Box::new(ReadOnlyLink));
+        app.lock_live_file(Box::<ReadOnlyLink>::default());
         // It writes over no live file, its own included: the room keeps that one.
-        app.set_file_guards(Some(write_guard(profile_root, Some(PathBuf::from(path)))), None);
+        let ended = Arc::new(AtomicBool::new(false));
+        let own = Own { path: PathBuf::from(path), ended: Arc::clone(&ended) };
+        app.set_file_guards(Some(write_guard(profile_root, Some(own))), None);
         Self {
             asked_forward: instance.map(Server::asked_forward),
             release_claim: instance.map(|server| Box::new(server.releaser()) as Box<dyn FnOnce()>),
@@ -166,6 +170,7 @@ impl LiveHost {
             not_joining: None,
             settled: false,
             began: now(),
+            ended,
             #[cfg(test)]
             clock: None,
         }
@@ -216,7 +221,7 @@ impl LiveHost {
         StripView {
             text: if ended { strip::ENDED } else { state.text() },
             people: if live { self.room.as_ref().map(|room| strip::initials(room.people())).unwrap_or_default() } else { Vec::new() },
-            saved: false,
+            saved: live && self.room.as_ref().is_some_and(Room::saved_shown),
             retry: state == LiveState::Retrying,
         }
     }
@@ -247,16 +252,23 @@ impl LiveHost {
         let now = self.clock_ms();
         let Some(room) = &mut self.room else { return };
         room.pump(now);
+        if room.mode() == Mode::Joined && app.live_save.is_none() {
+            // In the room: Save goes there, and the window's own file is never written.
+            app.live_save = Some(LiveSave::Room(room.saver()));
+        }
         if self.settled || matches!(room.mode(), Mode::Joining | Mode::Joined) {
             return;
         }
         if room.was_joined() {
             // The room's document, as the room left it, stays shown and read-only for good:
-            // DriveCraft may fetch a newer file under it, which a save would overwrite.
+            // DriveCraft may fetch a newer file under it, which a save would overwrite. What the
+            // room never confirmed is only here now: closing asks, and Save As keeps a copy.
+            self.ended.store(true, Ordering::SeqCst);
+            app.live_save = Some(LiveSave::Ended);
             if let Some(finished) = room.take_finished() {
                 app.session = finished;
             }
-            app.live = Some(Box::new(ReadOnlyLink));
+            app.live = Some(Box::new(ReadOnlyLink { lost: room.lost_work() }));
             if matches!(room.mode(), Mode::Ended(_)) {
                 // The next live open of the file starts a fresh window.
                 self.settled = true;
@@ -302,22 +314,42 @@ impl LiveHost {
     }
 }
 
+/// The live file's own window: its file, and whether the room it was in is over.
+struct Own {
+    path: PathBuf,
+    ended: Arc<AtomicBool>,
+}
+
 /// Refuses writing a path that a live window holds, without disturbing that window. `own` is this
-/// window's live file.
-fn write_guard(profile_root: Option<&Path>, own: Option<PathBuf>) -> FileGuard {
+/// window's live file, which it never writes: the room keeps it, and once the room is over
+/// DriveCraft may fetch a newer file under it, even after the window gave up its claims.
+fn write_guard(profile_root: Option<&Path>, own: Option<Own>) -> FileGuard {
     let root = profile_root.map(Path::to_path_buf);
     Arc::new(move |path: &Path| {
-        if !single_instance::held_live(path, root.as_deref()) {
-            return None;
+        if let Some(own) = &own
+            && same_file(&own.path, path)
+        {
+            let why = if own.ended.load(Ordering::SeqCst) { NO_LONGER_LIVE } else { "This document is live in ShareCraft; it saves there." };
+            return Some(t(why).to_string());
         }
-        let is_own = own.as_deref().is_some_and(|own| matches!((own.canonicalize(), path.canonicalize()), (Ok(a), Ok(b)) if a == b));
-        let why = if is_own {
-            "This document is live in ShareCraft; it saves there."
-        } else {
-            "This file is open live in another PdfCraft window; it saves there."
-        };
-        Some(t(why).to_string())
+        single_instance::held_live(path, root.as_deref()).then(|| t("This file is open live in another PdfCraft window; it saves there.").to_string())
     })
+}
+
+/// Whether `a` and `b` name one file, however spelled. A file not there is named by its folder and
+/// name.
+fn same_file(a: &Path, b: &Path) -> bool {
+    let resolve = |path: &Path| {
+        path.canonicalize().ok().or_else(|| {
+            let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+            Some(folder.canonicalize().ok()?.join(path.file_name()?))
+        })
+    };
+    match (resolve(a), resolve(b)) {
+        (Some(a), Some(b)) if cfg!(windows) => a.as_os_str().eq_ignore_ascii_case(b.as_os_str()),
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
 }
 
 /// An ordinary window's guards: it neither writes nor opens a file that is live in another
@@ -333,12 +365,19 @@ pub(crate) fn guard_live_files(app: &mut PdfCraftApp, profile_root: Option<&Path
 /// Why a change is refused while the window is read-only.
 const READ_ONLY: &str = "You can only view this document.";
 
-/// The app's link while no room is joined: every change is refused.
-struct ReadOnlyLink;
+/// The app's link while the window is not in the room: every change is refused.
+#[derive(Default)]
+struct ReadOnlyLink {
+    /// The room ended before it confirmed a change of this person's: only this window holds it.
+    lost: bool,
+}
 
 impl LiveLink for ReadOnlyLink {
     fn may_edit(&self) -> bool {
         false
+    }
+    fn unsaved(&self) -> bool {
+        self.lost
     }
     fn submit(&self, _: &mut Session, _: DocId, _: Edit) -> Result<(), LiveRefusal> {
         Err(LiveRefusal::Text(t(READ_ONLY).to_string()))

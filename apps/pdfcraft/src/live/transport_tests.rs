@@ -93,7 +93,7 @@ pub(super) struct RoomState {
     bearers: Vec<String>,
     pub(super) dials: usize,
     /// The status every upgrade is answered with, while set.
-    refuse_dial: Option<u16>,
+    pub(super) refuse_dial: Option<u16>,
 }
 
 /// The stand-in room's socket opener: each socket after the first carries a fresh pass.
@@ -475,7 +475,7 @@ fn each_end_reason_has_its_own_strip_text() {
 
 #[test]
 fn wrong_version_text_names_pdfcraft() {
-    assert_eq!(strip::WRONG_VERSION, "This PdfCraft can't join live editing on this server. Install the newer ThineCraft desktop.");
+    assert_eq!(strip::WRONG_VERSION, "This PdfCraft can’t join live editing on this server. Install the newer ThineCraft desktop.");
 }
 
 /// Held while a test raises the process's log level and relies on where it then is.

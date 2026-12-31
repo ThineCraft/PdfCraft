@@ -325,6 +325,11 @@ impl PdfCraftApp {
             && (matches!(id, "file.open" | "file.open_recent" | "file.close" | "file.close_all" | crate::menus::QUIT) || id.starts_with("create."))
     }
 
+    /// Whether the registered command `id` can run now, as its menu item shows it.
+    pub fn can_run(&self, id: &str) -> bool {
+        commands::command(id).is_some_and(|spec| self.command_enabled(spec))
+    }
+
     /// Whether a registered command can run now. The engine judges the document (security,
     /// contents, undo history); view state it can't see is checked here.
     pub(crate) fn command_enabled(&self, spec: &CommandSpec) -> bool {

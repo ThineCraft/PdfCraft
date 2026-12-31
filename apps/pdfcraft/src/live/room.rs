@@ -4,12 +4,15 @@
 //! as the browser page carries them over `postMessage` (`apps/pdfcraft-web/src/live.rs`).
 //!
 //! Joined, the room's session is lent to the app for each call into it ([`Room::during`]), as the
-//! browser editor lends it; the app shows the room's document alone. Saving through the room is
-//! not here yet: the window's own file is never written while it is live (the write guard).
+//! browser editor lends it; the app shows the room's document alone. Save goes to the room, which
+//! stores the document on its own ([`Room::saver`]); the window's own file is never written while
+//! it is live (D591). "Saved to ShareCraft" shows once a stored version holds every change of this
+//! person's, as in WordCraft and GridCraft (D593).
 //!
 //! Nothing here logs a name, a frame, a payload or file bytes.
 
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
@@ -138,6 +141,16 @@ struct Shared {
     over: Cell<Option<LiveState>>,
     /// Counts the bases loaded, so the screen knows the shown document was replaced.
     bases: Cell<u64>,
+    /// The socket is, as far as the window knows, in the room.
+    connected: Cell<bool>,
+    /// An entry was sent since the last pump.
+    entry_sent: Cell<bool>,
+    /// The person pressed Save, and no stored version holds their changes yet.
+    save_asked: Cell<bool>,
+    /// "Saved to ShareCraft" shows.
+    saved_shown: Cell<bool>,
+    /// Pictures given to the room to keep and not answered for: their entries wait for them.
+    uploading: RefCell<BTreeSet<String>>,
     ctx: egui::Context,
 }
 
@@ -154,7 +167,13 @@ impl Shared {
     fn post_all(&self, out: &[LiveEditorMsg]) {
         for message in out {
             match message {
-                LiveEditorMsg::Send(frame) => self.send(Command::Send(frame.clone())),
+                LiveEditorMsg::Send(frame) => {
+                    // Only the frame's type is read, from its start, as the page reads it.
+                    if frame.starts_with(r#"{"type":"entry""#) {
+                        self.entry_sent.set(true);
+                    }
+                    self.send(Command::Send(frame.clone()));
+                }
                 LiveEditorMsg::Reset { kind } => self.send(Command::Reset(kind)),
                 LiveEditorMsg::Load { revision, at } => self.send(Command::Load { revision: revision.clone(), at: *at }),
                 LiveEditorMsg::Checkpoint { ticket, at, base, bytes, session_data, .. } => self.send(Command::Checkpoint(CheckpointJob {
@@ -203,10 +222,75 @@ impl Shared {
             (take_media_puts(&mut seat), media_to_fetch(&mut seat, now))
         };
         for put in puts {
+            self.uploading.borrow_mut().insert(hex(&put.sha256));
             self.send(Command::MediaPut { sha256: hex(&put.sha256), mime: MEDIA_TYPE.to_string(), bytes: Arc::new(put.bytes) });
         }
         for hash in fetches {
             self.send(Command::MediaGet { sha256: hex(&hash) });
+        }
+    }
+
+    /// Whether leaving now would lose a change of this person's: changes the room has not
+    /// confirmed go out with the leave, except while offline, or behind a picture the room does
+    /// not keep yet.
+    fn would_lose(&self, seat: &Seat) -> bool {
+        let uploading = !self.uploading.borrow().is_empty();
+        uploading || (seat.waiting() > 0 && (!self.connected.get() || seat.offline()))
+    }
+
+    /// The person's Save: the room stores the document on its own. False when a change cannot
+    /// reach it now.
+    fn save(&self) -> bool {
+        self.save_asked.set(true);
+        self.saved_shown.set(false);
+        self.ctx.request_repaint();
+        self.seat().try_borrow().is_ok_and(|seat| !self.would_lose(&seat))
+    }
+}
+
+/// Whether a stored version of the file holds this window's changes. Once the room has confirmed
+/// all of them they lie at or before the log's head at that moment, so a stored version through
+/// that position holds them, whether it is reported before or after the confirmation reaches this
+/// window. As WordCraft's and GridCraft's (D593).
+#[derive(Debug, Default)]
+struct Unsaved {
+    unsaved: bool,
+    /// The position a stored version must reach, once every change was confirmed.
+    need: Option<u64>,
+    head: u64,
+    /// The furthest position the room reported stored.
+    stored: Option<u64>,
+}
+
+impl Unsaved {
+    fn sent(&mut self) {
+        self.unsaved = true;
+        self.need = None;
+    }
+
+    fn head(&mut self, seq: u64) {
+        self.head = self.head.max(seq);
+    }
+
+    /// The room confirmed every change this window sent.
+    fn confirmed(&mut self) {
+        if self.unsaved && self.need.is_none() {
+            self.need = Some(self.head);
+            self.settle();
+        }
+    }
+
+    fn saved(&mut self, through: u64) {
+        self.stored = Some(self.stored.map_or(through, |stored| stored.max(through)));
+        self.settle();
+    }
+
+    fn settle(&mut self) {
+        if let (Some(need), Some(stored)) = (self.need, self.stored)
+            && stored >= need
+        {
+            self.unsaved = false;
+            self.need = None;
         }
     }
 }
@@ -234,8 +318,10 @@ pub struct Room {
     mode: Mode,
     /// The clock at the first pump: joining is timed from it.
     since_ms: Option<u64>,
-    /// The socket is, as far as the window knows, in the room.
-    connected: bool,
+    /// Whether a stored version holds this window's changes.
+    unsaved: Unsaved,
+    /// The room ended before a change of this person's could reach it.
+    lost_work: bool,
     /// The window showed the room's document.
     was_joined: bool,
     /// The thread has released DriveCraft's hold and stopped.
@@ -269,6 +355,11 @@ impl Room {
             now_ms: Cell::new(0),
             over: Cell::new(failed.then_some(LiveState::NotLive(Why::Other))),
             bases: Cell::new(0),
+            connected: Cell::new(false),
+            entry_sent: Cell::new(false),
+            save_asked: Cell::new(false),
+            saved_shown: Cell::new(false),
+            uploading: RefCell::default(),
             ctx: ctx.clone(),
         });
         Self {
@@ -277,7 +368,8 @@ impl Room {
             pipe,
             mode: Mode::Joining,
             since_ms: None,
-            connected: false,
+            unsaved: Unsaved::default(),
+            lost_work: false,
             was_joined: false,
             released: failed,
             left: false,
@@ -303,7 +395,7 @@ impl Room {
     pub fn state(&self) -> LiveState {
         match self.mode {
             Mode::Joining => LiveState::Joining,
-            Mode::Joined if !self.connected => LiveState::Retrying,
+            Mode::Joined if !self.shared.connected.get() => LiveState::Retrying,
             Mode::Joined => LiveState::Live { view_only: self.shared.seat().try_borrow().is_ok_and(|seat| !seat.may_edit()) },
             Mode::Ending(state) | Mode::Ended(state) => state,
         }
@@ -314,11 +406,54 @@ impl Room {
         self.shared.send(Command::Retry);
     }
 
+    /// The app's Save while the window is in the room ([`pdfcraft_ui_egui::live::LiveSave::Room`]).
+    pub fn saver(&self) -> Box<dyn Fn() -> bool> {
+        let shared = Rc::clone(&self.shared);
+        Box::new(move || shared.save())
+    }
+
+    /// Whether "Saved to ShareCraft" shows: after a Save, a stored version holds every change of
+    /// this person's.
+    pub fn saved_shown(&self) -> bool {
+        self.shared.saved_shown.get()
+    }
+
+    /// Whether the room ended before a change of this person's could reach it.
+    pub fn lost_work(&self) -> bool {
+        self.lost_work
+    }
+
+    /// Takes note of an entry sent: no stored version holds it yet.
+    fn note_sent(&mut self) {
+        if self.shared.entry_sent.take() {
+            self.unsaved.sent();
+            self.shared.saved_shown.set(false);
+        }
+    }
+
+    /// Shows a Save done once a stored version holds everything of this window's.
+    fn follow_save(&mut self) {
+        if self.mode != Mode::Joined || !self.shared.connected.get() {
+            return;
+        }
+        let Ok(waiting) = self.shared.seat().try_borrow().map(|seat| seat.waiting() > 0) else { return };
+        if waiting {
+            return;
+        }
+        self.unsaved.confirmed();
+        if !self.unsaved.unsaved && self.shared.save_asked.take() {
+            self.shared.saved_shown.set(true);
+            self.shared.ctx.request_repaint();
+        }
+    }
+
     /// Once per frame, before the app runs, minimised or not: the room's events go to the seat
     /// and the seat's messages to the room.
     pub fn pump(&mut self, now_ms: u64) {
         self.shared.now_ms.set(now_ms);
         let since = *self.since_ms.get_or_insert(now_ms);
+        // Sent by the app's own changes, before anything the room says about them.
+        self.note_sent();
         loop {
             match self.events.try_recv() {
                 Ok(event) => self.event(event),
@@ -344,7 +479,7 @@ impl Room {
                 if self.shared.seat().try_borrow().is_ok_and(|seat| seat.is_active() && !seat.offline()) {
                     self.mode = Mode::Joined;
                     self.was_joined = true;
-                    self.connected = true;
+                    self.shared.connected.set(true);
                     self.shared.send(Command::Live);
                     log::info!("live: joined");
                 } else if now_ms.saturating_sub(since) >= JOIN_LIMIT_MS {
@@ -354,13 +489,15 @@ impl Room {
             }
             Mode::Joined => {
                 let back = self.shared.seat().try_borrow().is_ok_and(|seat| seat.is_active() && !seat.offline());
-                if back && !self.connected {
-                    self.connected = true;
+                if back && !self.shared.connected.get() {
+                    self.shared.connected.set(true);
                     self.shared.send(Command::Live);
                 }
             }
             Mode::Ending(_) | Mode::Ended(_) => {}
         }
+        self.note_sent();
+        self.follow_save();
         if let Mode::Ending(state) = self.mode
             && (self.released || self.pipe.close())
         {
@@ -396,7 +533,7 @@ impl Room {
             Event::Open => LivePageMsg::Open,
             Event::Frame(frame) => LivePageMsg::Frame(frame),
             Event::Closed => {
-                self.connected = false;
+                self.shared.connected.set(false);
                 LivePageMsg::Closed
             }
             Event::Base(base) => {
@@ -415,6 +552,7 @@ impl Room {
                 return;
             }
             Event::MediaStored { sha256, ok } => {
+                self.shared.uploading.borrow_mut().remove(&sha256);
                 let out = match (unhex(&sha256), self.shared.seat().try_borrow_mut()) {
                     (Some(hash), Ok(mut seat)) => media_stored(&mut seat, now, hash, ok),
                     _ => return,
@@ -422,21 +560,21 @@ impl Room {
                 return self.shared.post_all(&out);
             }
             Event::Retrying => {
-                self.connected = false;
+                self.shared.connected.set(false);
                 return;
             }
             Event::Ended(end) => {
-                self.connected = false;
+                // The thread has closed the socket: what still waits cannot go out.
+                self.shared.connected.set(false);
                 return self.end(LiveState::ended(end));
             }
             Event::Released => {
                 self.released = true;
                 return;
             }
-            // Stored versions and the log's head are for saving through the room, which this window
-            // does not do yet: only noted.
-            Event::Saved { through } => return log::debug!("live: the room stored the document through {through}"),
-            Event::Head(head) => return log::debug!("live: the room's log reaches {head}"),
+            // For the strip's "Saved to ShareCraft".
+            Event::Saved { through } => return self.unsaved.saved(through),
+            Event::Head(head) => return self.unsaved.head(head),
         };
         if matches!(self.mode, Mode::Joining | Mode::Joined) {
             let out = self.shared.core.hear(message, now);
@@ -451,6 +589,10 @@ impl Room {
             return;
         }
         self.mode = Mode::Ending(state);
+        // Before the seat leaves, which sends what it can.
+        self.lost_work = self.shared.seat().try_borrow().is_ok_and(|seat| self.shared.would_lose(&seat));
+        self.shared.save_asked.set(false);
+        self.shared.saved_shown.set(false);
         let out = self.shared.core.hear(LivePageMsg::Stop, self.shared.now_ms.get());
         self.shared.post_all(&out);
         self.shared.send(Command::Leave);
@@ -486,7 +628,7 @@ impl Room {
             let result = call(app);
             if lent {
                 // Outside the call nothing reaches the room's document: the read-only link again.
-                app.live = Some(Box::new(super::ReadOnlyLink));
+                app.live = Some(Box::<super::ReadOnlyLink>::default());
             }
             std::mem::swap(session, &mut app.session);
             result
@@ -624,6 +766,10 @@ impl LiveLink for DesktopLink {
     fn changes(&self) -> u64 {
         let Ok(seat) = self.0.seat().try_borrow() else { return 0 };
         seat.editor().map_or(0, pdfcraft_live::editor::PdfLiveEditor::changes)
+    }
+
+    fn unsaved(&self) -> bool {
+        self.0.seat().try_borrow().is_ok_and(|seat| self.0.would_lose(&seat))
     }
 }
 

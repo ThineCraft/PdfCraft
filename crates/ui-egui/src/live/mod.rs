@@ -17,6 +17,24 @@ use pdfcraft_engine::{DocId, Edit, Session};
 /// What a refused command says (D524).
 pub const NOT_AVAILABLE: &str = "Not available while editing together.";
 
+/// What Save says in a live file's window when a change of this person's cannot reach the room now.
+pub const NOT_SAVED: &str = "Not saved yet: your changes have not reached ShareCraft.";
+
+/// What Save says in a live file's window once the room is over.
+pub const NO_LONGER_LIVE: &str = "This document is no longer live. Reopen it from DriveCraft, or use Save As to keep a copy.";
+
+/// How the window of a live file saves, set by its host (the desktop): the room keeps the file, so
+/// no save of the window writes it (D591). Save As writes a copy elsewhere and the window stays on
+/// the live document.
+pub enum LiveSave {
+    /// In the room, which stores the document on its own. Save asks whether every change of this
+    /// person's can reach the room now (`true`), and from then on the host shows when a stored
+    /// version holds them.
+    Room(Box<dyn Fn() -> bool>),
+    /// The room is over: the window is read-only on its copy, and Save writes nothing.
+    Ended,
+}
+
 /// Why the room did not take a change.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LiveRefusal {
@@ -71,6 +89,11 @@ pub trait LiveLink {
     /// or this person's own put in its place. The screen draws its pages again when it moves.
     fn changes(&self) -> u64 {
         0
+    }
+    /// Whether this person changed something the room may never get, which only this window
+    /// holds now: closing asks about it.
+    fn unsaved(&self) -> bool {
+        false
     }
 }
 
@@ -136,7 +159,7 @@ impl crate::PdfCraftApp {
     }
 
     /// Sends the typing that waited, now; a refusal is told.
-    fn send_waiting_typing(&mut self) -> Option<DocId> {
+    pub(crate) fn send_waiting_typing(&mut self) -> Option<DocId> {
         let (_, id, edit) = self.live_typing.waiting.take()?;
         if let Err(error) = self.send_live(id, edit) {
             let text = self.live_refused.take().unwrap_or_else(|| error.to_string());
@@ -229,6 +252,10 @@ impl crate::PdfCraftApp {
         self.views.clear();
         self.views.push(view);
         self.active = Some(0);
+        // A live file's window saves the room's document, and only that one.
+        if self.live_window {
+            self.host_doc = Some(id);
+        }
     }
 
     /// The strip saying who else is here and what they hold.

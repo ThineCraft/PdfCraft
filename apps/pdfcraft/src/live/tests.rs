@@ -343,7 +343,10 @@ struct Joining {
 }
 
 fn joining(folder: &Folder, instance: Option<&Server>, refuse: Option<PassError>) -> Joining {
-    let mut app = test_app();
+    joining_with(folder, instance, refuse, test_app())
+}
+
+fn joining_with(folder: &Folder, instance: Option<&Server>, refuse: Option<PassError>, mut app: PdfCraftApp) -> Joining {
     let ctx = egui::Context::default();
     let (connection, fakes) = connection(refuse, &folder.dir);
     let mut host = LiveHost::locked(&mut app, &folder.live, false, instance, folder.root());
@@ -425,6 +428,272 @@ fn joins_and_shows_live_in_sharecraft() {
     for (entry, bytes) in written {
         assert!(!String::from_utf8_lossy(&bytes).contains(SECRET), "{} holds the pass", entry.display());
     }
+}
+
+// ---- saving through the room ----
+
+use crate::DesktopShell;
+
+/// What a Save of the live file's window says once the room is over.
+const NO_LONGER_LIVE: &str = "This document is no longer live. Reopen it from DriveCraft, or use Save As to keep a copy.";
+/// What a write onto the live file's own path says while the window is in the room.
+const SAVES_THERE: &str = "This document is live in ShareCraft; it saves there.";
+
+/// A live window in the room, with both claims, over stand-ins; its file service is `app`'s.
+#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+fn joined_with(folder: &Folder, server: &Server, app: PdfCraftApp) -> Joining {
+    let mut w = joining_with(folder, Some(server), None, app);
+    w.until("the join", Joining::heard_join);
+    w.answer_join();
+    w.until("live", |w| w.host().state() == LiveState::Live { view_only: false });
+    w.window.run_steps(2);
+    w
+}
+
+#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+fn joined(folder: &Folder, server: &Server) -> Joining {
+    joined_with(folder, server, test_app())
+}
+
+impl Joining {
+    /// Runs `call` on the app as a frame does: with the room's document lent to it.
+    fn inside<T>(&mut self, call: impl FnOnce(&mut PdfCraftApp, &egui::Context) -> T) -> T {
+        let ctx = self.window.ctx.clone();
+        let DesktopShell { app, live } = self.window.state_mut();
+        match live {
+            Some(live) => live.during(app, |app| call(app, &ctx)),
+            None => call(app, &ctx),
+        }
+    }
+
+    /// A change of this person's: the first page turned.
+    fn rotate(&mut self) -> bool {
+        self.inside(|app, ctx| app.apply_edit(ctx, Edit::RotatePages { pages: vec![0], degrees: 90 }))
+    }
+
+    /// File › Save (Ctrl+S): `None` when it is greyed out.
+    fn save(&mut self) -> Option<bool> {
+        let saved = self.inside(|app, ctx| {
+            let enabled = app.can_run("file.save");
+            enabled.then(|| app.save_active(ctx, SaveTarget::InPlace))
+        });
+        self.window.run_steps(2);
+        saved
+    }
+
+    /// File › Save As, the picker answering `to`.
+    fn save_as(&mut self, files: &ScriptedFiles, to: &Path) {
+        files.answer_next(Picked::Paths(vec![to.to_path_buf()])).unwrap();
+        self.inside(|app, ctx| app.save_active(ctx, SaveTarget::As));
+        self.window.run_steps(3);
+    }
+
+    /// The window's own changes the room heard.
+    fn entries(&self) -> usize {
+        self.fakes.room.lock().unwrap().heard.iter().filter(|frame| frame.starts_with(r#"{"type":"entry""#)).count()
+    }
+
+    /// The room sends the window's own entries back, numbered from 1: that confirms them.
+    /// Returns how many there are.
+    fn confirm(&self) -> u64 {
+        let heard = self.fakes.room.lock().unwrap().heard.clone();
+        let sent: Vec<serde_json::Value> = heard.iter().filter_map(|frame| serde_json::from_str(frame).ok()).collect();
+        let client = sent.iter().find(|frame| frame["type"] == "live_join").unwrap()["client"].clone();
+        let mut seq = 0_u64;
+        let mut room = self.fakes.room.lock().unwrap();
+        for entry in sent.iter().filter(|frame| frame["type"] == "entry") {
+            seq += 1;
+            let echo = serde_json::json!({
+                "at_ms":1_795_219_200_000_i64, "seed":7, "kind":"change", "participant":3, "client":client,
+                "local":entry["local"], "seen":entry["seen"], "payload":entry["payload"], "cancelled":false});
+            // The server writes a frame's type first, which the room's thread reads from its start.
+            room.incoming.push_back(Some(format!(r#"{{"type":"entry","entry":{{"seq":{seq},{}}}"#, &echo.to_string()[1..])));
+        }
+        seq
+    }
+
+    /// The room stored a version holding its log through `through`.
+    fn stored(&self, through: u64) {
+        let frame = format!(r#"{{"type":"saved","revision":"r2","through":{through},"verified":false,"major":false}}"#);
+        self.fakes.room.lock().unwrap().incoming.push_back(Some(frame));
+    }
+
+    /// A few frames, with time for the room's thread.
+    fn linger(&mut self) {
+        for _ in 0..20 {
+            self.window.run_steps(1);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// The text of every notice the window shows.
+    fn notices(&self) -> Vec<String> {
+        use craft::ui::runtime::{env::WindowKey, toast};
+        toast::cards(&self.window.ctx, &WindowKey::main())
+            .into_iter()
+            .map(|card| {
+                let toast = &card.toast;
+                let parts = toast.title.iter().chain(std::iter::once(&toast.message)).chain(&toast.lines);
+                parts.map(|part| part.as_str()).filter(|text| !text.is_empty()).collect::<Vec<_>>().join("\n")
+            })
+            .collect()
+    }
+
+    fn told(&self, text: &str) -> bool {
+        self.notices().iter().any(|notice| notice.contains(text))
+    }
+
+    /// The room is over after `frame`, and DriveCraft's pipe is closed.
+    fn end_with(&mut self, frame: &str) {
+        self.fakes.room.lock().unwrap().incoming.push_back(Some(frame.to_string()));
+        self.until("ended", |w| w.host().strip_view().text == strip::ENDED && w.fakes.released.load(Ordering::SeqCst));
+        self.linger();
+    }
+}
+
+/// Before the join the window is read-only and Save is greyed; once in the room, Save is there.
+#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+#[test]
+fn window_is_read_only_until_joined() {
+    let folder = Folder::new("unjoined");
+    let Claim::Primary(server) = folder.claim_live() else { panic!("the first claim") };
+    let mut w = joining(&folder, Some(&server), None);
+    w.until("the join", Joining::heard_join);
+    assert!(!w.rotate(), "no change before the join");
+    assert_eq!(w.save(), None, "Save is greyed");
+    w.answer_join();
+    w.until("live", |w| w.host().state() == LiveState::Live { view_only: false });
+    w.window.run_steps(2);
+    assert!(w.rotate(), "a change once in the room");
+    assert!(w.save().is_some(), "Save is there");
+}
+
+/// Save, Ctrl+S and the close question's Save all go to the room: the local file is never written
+/// while the window is live (D591).
+#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+#[test]
+fn pdf_save_while_live_writes_no_local_file() {
+    let folder = Folder::new("savelocal");
+    let Claim::Primary(server) = folder.claim_live() else { panic!("the first claim") };
+    let mut w = joined(&folder, &server);
+    let written = std::fs::metadata(&folder.live).unwrap().modified().unwrap();
+    assert!(w.rotate());
+    w.until("the change in the room", |w| w.entries() == 1);
+    assert_eq!(w.save(), Some(true), "the room has the change");
+    let ctx = w.window.ctx.clone();
+    assert!(w.inside(|app, _| app.execute(&ctx, "file.save")), "the menu's and Ctrl+S's command");
+    w.linger();
+    assert_eq!(std::fs::read(&folder.live).unwrap(), PDF, "the local file is not written");
+    assert_eq!(std::fs::metadata(&folder.live).unwrap().modified().unwrap(), written);
+    assert_eq!(walk(&folder.dir).iter().filter(|f| f.extension().is_some_and(|e| e == "pdf" || e == "tmp")).count(), 2, "and no file beside it");
+    assert!(w.app().first_dirty().is_none(), "nothing to ask about on close");
+    assert_eq!(w.host().state(), LiveState::Live { view_only: false });
+}
+
+/// Save As in the room writes a copy elsewhere and the window stays on the live document; onto the
+/// live file's own path the window's write guard refuses, and says why.
+#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+#[test]
+fn save_as_in_the_room_writes_only_a_copy_elsewhere() {
+    let folder = Folder::new("saveas");
+    let Claim::Primary(server) = folder.claim_live() else { panic!("the first claim") };
+    let files = Arc::new(ScriptedFiles::new());
+    let mut w = joined_with(&folder, &server, test_app_with(files.clone()));
+    assert!(w.rotate());
+    w.save_as(&files, Path::new(&folder.live));
+    assert!(files.written().is_empty(), "nothing is written onto the live file");
+    w.until("the reason", |w| w.told(SAVES_THERE));
+    let copy = folder.dir.join("copy.pdf");
+    w.save_as(&files, &copy);
+    assert_eq!(files.written(), std::slice::from_ref(&copy), "a copy elsewhere");
+    assert_ne!(files.file(&copy).unwrap(), PDF, "with the change");
+    let app = w.app();
+    assert_eq!(app.session.get(app.views[0].id).and_then(|d| d.path.clone()), Some(folder.live.clone()), "still the live document");
+    assert_eq!(w.host().state(), LiveState::Live { view_only: false });
+    assert!(w.rotate(), "and still in the room");
+}
+
+/// The room stores on its own: Save shows "Saved to ShareCraft" once a stored version holds this
+/// window's changes, and a new change takes it away.
+#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+#[test]
+fn save_while_live_shows_saved_to_sharecraft() {
+    let folder = Folder::new("saved");
+    let Claim::Primary(server) = folder.claim_live() else { panic!("the first claim") };
+    let mut w = joined(&folder, &server);
+    assert!(w.rotate());
+    w.until("the change in the room", |w| w.entries() == 1);
+    assert_eq!(w.save(), Some(true));
+    w.stored(0);
+    w.linger();
+    assert!(!w.host().strip_view().saved, "the change is neither confirmed nor stored");
+    let through = w.confirm();
+    w.linger();
+    assert!(!w.host().strip_view().saved, "the stored version is older than the change");
+    w.stored(through);
+    w.until("saved", |w| w.host().strip_view().saved);
+    assert_eq!(w.host().strip_view().text, strip::LIVE);
+    assert!(w.rotate());
+    w.until("no longer saved", |w| !w.host().strip_view().saved);
+}
+
+/// A window that joined and lost the room stays read-only on its copy: no Save writes the live
+/// file, a change the room never confirmed is asked about on close, and Save As keeps it elsewhere.
+#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+#[test]
+fn joined_then_ended_window_never_writes_and_keeps_what_the_room_lost() {
+    let folder = Folder::new("ended");
+    let Claim::Primary(server) = folder.claim_live() else { panic!("the first claim") };
+    let files = Arc::new(ScriptedFiles::new());
+    let mut w = joined_with(&folder, &server, test_app_with(files.clone()));
+    assert!(w.rotate());
+    w.until("the change in the room", |w| w.entries() == 1);
+    // Removed from the room before it confirmed the change.
+    w.end_with(r#"{"type":"removed"}"#);
+    assert!(!w.rotate(), "read-only");
+    assert_eq!(w.save(), Some(false), "Save writes nothing");
+    w.until("the reason", |w| w.told(NO_LONGER_LIVE));
+    w.save_as(&files, Path::new(&folder.live));
+    assert!(files.written().is_empty(), "nothing onto the live file, though the claims are given up");
+    assert!(w.app().first_dirty().is_some(), "the lost change is asked about on close");
+    let copy = folder.dir.join("kept.pdf");
+    w.save_as(&files, &copy);
+    assert_eq!(files.written(), std::slice::from_ref(&copy));
+    assert_ne!(files.file(&copy).unwrap(), PDF, "the copy keeps the change");
+    assert!(!w.rotate(), "still read-only");
+    assert_eq!(std::fs::read(&folder.live).unwrap(), PDF);
+}
+
+/// The room confirmed everything before it ended: nothing is asked on close.
+#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+#[test]
+fn an_ended_window_with_nothing_lost_closes_unasked() {
+    let folder = Folder::new("endedclean");
+    let Claim::Primary(server) = folder.claim_live() else { panic!("the first claim") };
+    let mut w = joined(&folder, &server);
+    assert!(w.rotate());
+    w.until("the change in the room", |w| w.entries() == 1);
+    w.confirm();
+    w.linger();
+    w.end_with(r#"{"type":"removed"}"#);
+    assert!(w.app().first_dirty().is_none());
+    assert_eq!(std::fs::read(&folder.live).unwrap(), PDF);
+}
+
+#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+#[test]
+fn engine_mismatch_shows_version_text_and_stops() {
+    let folder = Folder::new("mismatch");
+    let Claim::Primary(server) = folder.claim_live() else { panic!("the first claim") };
+    let mut w = joining(&folder, Some(&server), None);
+    w.until("the join", Joining::heard_join);
+    w.fakes.room.lock().unwrap().incoming.push_back(Some(r#"{"type":"engine_mismatch","room_engine":"older"}"#.to_string()));
+    w.until("unlocked", |w| !w.app().files_locked);
+    w.not_live(LiveState::WrongVersion, strip::WRONG_VERSION);
+    assert!(w.fakes.released.load(Ordering::SeqCst), "the pipe is closed");
+    let dials = w.fakes.room.lock().unwrap().dials;
+    w.linger();
+    assert_eq!(w.fakes.room.lock().unwrap().dials, dials, "no reconnecting");
 }
 
 /// Every file under `dir`.
