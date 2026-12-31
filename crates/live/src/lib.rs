@@ -18,3 +18,7 @@ pub mod media;
 pub mod routes;
 pub mod seat;
 pub mod undo;
+
+/// This build's name in a live join, set by the build script: a room admits only editors naming
+/// the same one.
+pub const ENGINE_ID: &str = env!("PDFCRAFT_ENGINE_ID");

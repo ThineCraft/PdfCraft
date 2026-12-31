@@ -11,7 +11,7 @@ use collab_core::ids::Seq;
 use collab_live::client::{Effect, Event, LiveEditor, Mode, Stamp, Step};
 use live_seat::{Agreed, BaseKind, Checkpoint, LiveEditorMsg, LiveSeat, Refused, SeatAdapter, SeatError};
 use pdfcraft_engine::{Edit, Session};
-use protocol::live::{LivePerson, ParticipantNo};
+use protocol::live::{LiveBuild, LivePerson, ParticipantNo};
 use serde_json::{Value as Json, json};
 
 use crate::calc::{Person, should_recalculate};
@@ -196,6 +196,14 @@ impl SeatAdapter for PdfSeatAdapter {
 
     fn format(&self) -> &'static str {
         FORMAT
+    }
+
+    fn engine(&self) -> Option<String> {
+        Some(crate::ENGINE_ID.to_owned())
+    }
+
+    fn build(&self) -> LiveBuild {
+        if cfg!(target_arch = "wasm32") { LiveBuild::Browser } else { LiveBuild::Desktop }
     }
 
     fn load_base(&mut self, base: BaseKind<'_>) -> Result<PdfLiveEditor, String> {

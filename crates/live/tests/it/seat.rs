@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use collab_core::ids::Seq;
 use collab_live::client::{Effect, EntryView, Event, LiveEditor, Stamp, Step};
 use live_seat::{Agreed, CrashNotes, LiveEditorMsg, LivePageMsg, LiveSeat, PageBase, SeatAdapter};
+use pdfcraft_live::ENGINE_ID;
 use pdfcraft_live::apply::Refusal;
 use pdfcraft_live::body::sha256;
 use pdfcraft_live::checkpoint::{fingerprint, write_checkpoint};
@@ -14,7 +15,7 @@ use pdfcraft_live::seat::{
     MAX_PRESENCE_BYTES, MEDIA_FAILED, MEDIA_FETCH_TRIES, MEDIA_RETRY_MS, PdfSeatAdapter, Upkeep, media_fetched, media_stored, media_to_fetch,
     notice_json, submit_edit, take_media_puts,
 };
-use protocol::live::{LivePerson, ParticipantNo};
+use protocol::live::{LivePerson, ParticipantNo, valid_engine};
 use serde_json::{Value as Json, json};
 
 use crate::support::note;
@@ -58,6 +59,38 @@ fn live_seat(participant: u32) -> LiveSeat<PdfSeatAdapter> {
     assert!(out.iter().any(|m| matches!(m, LiveEditorMsg::Load { at: 0, .. })), "the seat asks for the file");
     seat.handle(LivePageMsg::Base(PageBase { revision: Some("r1".into()), at: 0, bytes: blank(), session_data: None, stamp: None }), 5);
     seat
+}
+
+/// The join a seat sends when its socket opens.
+fn opening() -> (LiveSeat<PdfSeatAdapter>, Json) {
+    let mut seat = LiveSeat::new(PdfSeatAdapter::new("doc-1"), Arc::new(Notes::default()));
+    seat.handle(LivePageMsg::Start { document: "doc-1".into(), format: "pdfcraft/1".into(), can_edit: true }, 1);
+    let out = seat.handle(LivePageMsg::Open, 2);
+    let join = sends(&out).into_iter().find(|frame| frame["type"] == "live_join").expect("the open socket carries a join");
+    (seat, join)
+}
+
+#[test]
+fn join_names_engine_id() {
+    let (_, join) = opening();
+    assert_eq!(join["engine"], ENGINE_ID, "the room compares this name");
+    assert!(valid_engine(ENGINE_ID), "the server takes the name: {ENGINE_ID:?}");
+}
+
+#[test]
+fn native_build_is_desktop() {
+    let (_, join) = opening();
+    assert_eq!(join["build"], "desktop");
+}
+
+#[test]
+fn engine_mismatch_stops_the_seat() {
+    let (mut seat, _) = opening();
+    let mismatch = json!({"type":"engine_mismatch","room_engine":"another-build"});
+    let out = seat.handle(LivePageMsg::Frame(mismatch.to_string()), 3);
+    assert!(out.iter().any(|m| matches!(m, LiveEditorMsg::Notice(notice) if notice["kind"] == "engine_mismatch")), "{out:?}");
+    assert_eq!(seat.phase(), Some(collab_live::client::Phase::Closed));
+    assert!(sends(&seat.handle(LivePageMsg::Open, 4)).is_empty(), "it does not join again");
 }
 
 #[test]
