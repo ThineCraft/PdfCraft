@@ -109,6 +109,58 @@ fn host_save_delivers_pathless_document_and_preserves_failures() {
     assert_eq!(reopened.get(opened).unwrap().info.pages[0].rotation, 90);
 }
 
+/// A room that takes every change, as the browser's live link does.
+struct TakingRoom;
+
+impl crate::live::LiveLink for TakingRoom {
+    fn may_edit(&self) -> bool {
+        true
+    }
+    fn submit(
+        &self,
+        session: &mut pdfcraft_engine::Session,
+        id: pdfcraft_engine::DocId,
+        edit: pdfcraft_engine::Edit,
+    ) -> Result<(), crate::live::LiveRefusal> {
+        session.apply(id, edit).map_err(|e| crate::live::LiveRefusal::Text(e.to_string()))
+    }
+    fn history(&self, _: &mut pdfcraft_engine::Session, _: pdfcraft_engine::DocId, _: bool) -> Result<(), crate::live::LiveRefusal> {
+        Ok(())
+    }
+    fn others(&self) -> Vec<crate::live::OtherPlace> {
+        Vec::new()
+    }
+    fn holds(&self) -> Vec<crate::live::HeldMark> {
+        Vec::new()
+    }
+    fn set_presence(&self, _: Option<String>) {}
+}
+
+/// In the browser's live room the host's save does nothing here, and the room's lent document is
+/// left as the room built it: a save does not rebase it on the saved bytes (I4), or every
+/// participant's checkpoint would differ from this one's.
+#[test]
+fn a_host_save_in_a_live_room_leaves_the_lent_document_alone() {
+    let mut app = crate::PdfCraftApp::for_unit_tests();
+    let ctx = egui::Context::default();
+    app.open_bytes(&ctx, "sample.pdf", None, one_page_pdf()).unwrap();
+    let id = app.views[0].id;
+    app.apply_edit(&ctx, pdfcraft_engine::Edit::RotatePages { pages: vec![0], degrees: 90 });
+    app.host_save = Some(Box::new(|_, _, _| Ok(())));
+    app.live = Some(Box::new(TakingRoom));
+    let before = app.session.save_full_bytes(id).unwrap();
+    for target in [SaveTarget::InPlace, SaveTarget::As] {
+        assert_eq!(app.save_to_host(&ctx, id, "sample.pdf", target), Some(true));
+        let doc = app.session.get(id).unwrap();
+        assert!(doc.dirty && doc.path.is_none(), "{target:?} did not rebase the lent document");
+    }
+    assert_eq!(app.session.save_full_bytes(id).unwrap(), before, "the document is as the room built it");
+    // Outside a room the same save rebases it.
+    app.live = None;
+    assert_eq!(app.save_to_host(&ctx, id, "sample.pdf", SaveTarget::InPlace), Some(true));
+    assert!(!app.session.get(id).unwrap().dirty);
+}
+
 /// `one_page_pdf`, opening without a password, whose permissions refuse changes.
 fn no_changes_pdf() -> Vec<u8> {
     let mut doc = pdfcraft_cos::Document::open(std::sync::Arc::new(one_page_pdf())).unwrap();

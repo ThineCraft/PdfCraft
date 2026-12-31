@@ -335,6 +335,9 @@ impl PdfCraftApp {
         let result = self.host_save.as_ref()?(name, &bytes, target != SaveTarget::InPlace);
         match result {
             Ok(()) if target == SaveTarget::Copy => Some(true),
+            // The live room stores the document and its document is the room's, lent to this
+            // frame: rebasing it on these bytes would make its checkpoints differ from everyone's.
+            Ok(()) if self.live.is_some() => Some(true),
             Ok(()) => Some(self.finish_save(ctx, id, bytes, None)),
             Err(e) => {
                 self.notify_fmt("Couldn't save {name}: {e}", &[("name", name), ("e", &e)]);
