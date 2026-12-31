@@ -32,6 +32,21 @@ serde_json = { workspace = true }
 log = { workspace = true }
 # Native error dialog when a Nightly profile cannot be prepared.
 rfd = { workspace = true }
+# The bundle build's live co-editing (src/live): PdfCraft's side of a room, and the seat the
+# browser editor runs too.
+pdfcraft-live = { workspace = true, optional = true }
+live-seat = { workspace = true, optional = true }
+# The room's WebSocket, with Authorization: Bearer on the upgrade. Its TLS and the transfers' share
+# one trust source, the operating system's verifier (rustls-platform-verifier), and name their
+# crypto provider (ring), as both providers are in the tree.
+tungstenite = { version = "0.30", optional = true, features = ["__rustls-tls"] }
+rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std", "tls12"] }
+rustls-platform-verifier = { version = "0.7", optional = true }
+# live-base, live-checkpoint and live-media; already in the lockfile. No bundled roots.
+ureq = { version = "3.5", optional = true, default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
+# DriveCraft's pipe (src/live/pipe.rs): the server's process id, to check it runs as this user
+# before anything is sent; a safe wrapper over GetNamedPipeServerProcessId.
+interprocess = { version = "2", optional = true, default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Finder double-click / Open With / Dock drops arrive as Apple events (#73); this small audited
@@ -83,4 +98,16 @@ craft-update = { workspace = true }
 
 [features]
 # The build that ships inside the ThineCraft desktop installer: no update check at start, app id io.thinecraft.pdfcraft, agent folder Documents\ThineCraft\Agents\PdfCraft.
-thinecraft-bundle = ["pdfcraft-ui-egui/thinecraft-bundle", "pdfcraft-engine/thinecraft-bundle"]
+thinecraft-bundle = [
+    "pdfcraft-ui-egui/thinecraft-bundle",
+    "pdfcraft-engine/thinecraft-bundle",
+    # Desktop live co-editing (src/live): the ShareCraft room's socket and transfers, the live seat
+    # shared with the browser editor, and DriveCraft's pipe.
+    "dep:pdfcraft-live",
+    "dep:live-seat",
+    "dep:tungstenite",
+    "dep:rustls",
+    "dep:rustls-platform-verifier",
+    "dep:ureq",
+    "dep:interprocess",
+]

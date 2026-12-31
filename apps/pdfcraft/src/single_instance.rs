@@ -145,6 +145,13 @@ impl Server {
         Arc::clone(&self.asked)
     }
 
+    /// Whether this live window holds both of its file's claims, the ShareCraft address and the
+    /// local copy: only then is it the one window that may write the file.
+    #[cfg(feature = "thinecraft-bundle")]
+    pub fn holds_live_file(&self) -> bool {
+        self.sockets.len() >= 2
+    }
+
     /// What gives the claim up: the sockets are removed, so no later launch or window reaches this
     /// one, and the next to claim the same names listens in its place.
     #[cfg(feature = "thinecraft-bundle")]

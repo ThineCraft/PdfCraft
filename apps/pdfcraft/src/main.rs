@@ -740,20 +740,29 @@ impl eframe::App for DesktopShell {
 
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
         if let Some(live) = &mut self.live {
-            live.give_up_claim();
+            live.leave();
         }
         eframe::App::on_exit(&mut self.app, gl);
     }
 
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        if let Some(live) = &mut self.live {
-            live.pump(&mut self.app, ctx);
+        match &mut self.live {
+            Some(live) => {
+                live.pump(&mut self.app, ctx);
+                live.during(&mut self.app, |app| eframe::App::logic(app, ctx, frame));
+            }
+            None => eframe::App::logic(&mut self.app, ctx, frame),
         }
-        eframe::App::logic(&mut self.app, ctx, frame);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        eframe::App::ui(&mut self.app, ui, frame);
+        match &self.live {
+            Some(live) => {
+                live.show_strip(ui);
+                live.during(&mut self.app, |app| eframe::App::ui(app, ui, frame));
+            }
+            None => eframe::App::ui(&mut self.app, ui, frame),
+        }
     }
 }
 
@@ -899,7 +908,7 @@ fn app_creator<'a>(
         let live = {
             let root = launch_profile::current().root();
             match &live {
-                Some(target) => Some(live::LiveHost::open(&mut app, &target.path, two_paged, instance, root)),
+                Some(target) => Some(live::LiveHost::open(&mut app, target, two_paged, instance, root, &cc.egui_ctx, settings_dir())),
                 None => {
                     live::guard_live_files(&mut app, root);
                     None
