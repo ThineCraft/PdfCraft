@@ -682,7 +682,10 @@ impl PdfCraftApp {
                     view.enter_full_screen(self.full_screen_fill);
                 }
                 view.snapshot = Some(Snapshot { kind: SnapshotKind::Revision, revision: n, from });
-                self.views.push(view);
+                if let Err(why) = self.add_view(self.views.len(), view) {
+                    self.notify(why);
+                    return;
+                }
                 self.active = Some(self.views.len() - 1);
             }
             Err(e) => self.notify_fmt("Couldn't open revision {n}: {e}", &[("n", &n.to_string()), ("e", &e.to_string())]),
@@ -734,7 +737,10 @@ impl PdfCraftApp {
                     view.enter_full_screen(self.full_screen_fill);
                 }
                 view.snapshot = Some(Snapshot { kind: SnapshotKind::SignedVersion, revision, from });
-                self.views.push(view);
+                if let Err(why) = self.add_view(self.views.len(), view) {
+                    self.notify(why);
+                    return;
+                }
                 self.active = Some(self.views.len() - 1);
             }
             Err(e) => self.notify_fmt("Couldn't open the signed version: {e}", &[("e", &e.to_string())]),

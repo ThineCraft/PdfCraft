@@ -277,6 +277,11 @@ impl PdfCraftApp {
     /// second view in the second pane (the same document, twice); another tab moves there (two
     /// documents side by side). A tab of the second pane only turns the split.
     pub fn split_tab(&mut self, ctx: &egui::Context, index: usize, down: bool) {
+        // Asked before the split is made, so a refused second view leaves no empty pane.
+        if let Some(why) = self.second_tab_refusal() {
+            self.notify(why);
+            return;
+        }
         self.settle_panes(ctx);
         let Some(place) = self.place_of(index) else { return };
         match place {
@@ -315,7 +320,10 @@ impl PdfCraftApp {
         let mut twin = view.twin(&doc.info);
         twin.pane.place = place;
         twin.pane.placed = true;
-        self.views.push(twin);
+        if let Err(why) = self.add_view(self.views.len(), twin) {
+            self.notify(why);
+            return;
+        }
         self.active = Some(self.views.len() - 1);
     }
 

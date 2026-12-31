@@ -11,8 +11,8 @@ use std::sync::{Arc, PoisonError, RwLock};
 
 use craft::host::{FileError, Files, Host, PickId, PickRequest, Picked, WriteIntent};
 
-use crate::PdfCraftApp;
 use crate::live::LiveLink;
+use crate::{DocView, PdfCraftApp};
 
 /// Why the file at a path may not be opened or written by this window, in words for the person,
 /// or `None` when it may.
@@ -117,6 +117,25 @@ impl PdfCraftApp {
         self.open_guard.as_ref().and_then(|guard| guard(path))
     }
 
+    /// Why no tab may be added: a live file's window holds its one document and nothing beside
+    /// it. A tab of its own could not be saved, and would close unasked.
+    pub(crate) fn second_tab_refusal(&self) -> Option<String> {
+        (self.live_window && !self.views.is_empty()).then(|| tl!("This window holds only the live document.").to_string())
+    }
+
+    /// Add `view` as the tab at `at`: the one gate every new tab goes through. A document opened
+    /// for a refused tab is closed again.
+    pub(crate) fn add_view(&mut self, at: usize, view: DocView) -> Result<(), String> {
+        if let Some(why) = self.second_tab_refusal() {
+            if !self.views.iter().any(|v| v.id == view.id) {
+                self.session.close(view.id);
+            }
+            return Err(why);
+        }
+        self.views.insert(at.min(self.views.len()), view);
+        Ok(())
+    }
+
     /// Make this the window of one live file, which is open or opening: it opens and closes no
     /// other document, offers and keeps no recovery copies, leaves the last session's list as it
     /// was, and its documents take changes only through `link`.
@@ -141,3 +160,6 @@ impl PdfCraftApp {
         self.views.is_empty() && !self.open_under_way() && self.password_prompt.is_none()
     }
 }
+
+#[cfg(test)]
+mod tests;

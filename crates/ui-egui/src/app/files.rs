@@ -181,6 +181,10 @@ impl PdfCraftApp {
         bytes: Vec<u8>,
         activate: bool,
     ) -> Result<(), String> {
+        // Asked first, so no password is asked for a tab that can't be added.
+        if let Some(why) = self.second_tab_refusal() {
+            return Err(why);
+        }
         // Files opened before the first frame (the ones named at startup) are drawn once, in the
         // interface language, rather than in English and again when the frame applies it.
         self.apply_status_captions(i18n::Lang::from_pref(&self.language));
@@ -500,10 +504,10 @@ impl PdfCraftApp {
             None
         };
         let view = DocView::new(id, &doc.info, self.view_defaults, self.highlight_fields); // PLAN: assumed signature (pdf-canvas-w8)
+        self.add_view(self.views.len(), view)?;
         if opens_with.is_some() {
             self.set_right(opens_with);
         }
-        self.views.push(view);
         if activate {
             self.active = Some(self.views.len() - 1);
         }

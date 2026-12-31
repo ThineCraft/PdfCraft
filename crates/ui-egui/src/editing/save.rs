@@ -106,9 +106,11 @@ impl PdfCraftApp {
     }
 
     /// Whether tab `index` is the last one showing the host's document on a hosted page, which keeps
-    /// that tab open. A second tab of it (Duplicate tab, split view) closes.
+    /// that tab open. A second tab of it (Duplicate tab, split view) closes. A live file's window
+    /// keeps its one tab too: closing the window is the way out.
     pub(crate) fn keeps_tab(&self, index: usize) -> bool {
-        self.files_locked && self.host_doc.is_some() && self.views.get(index).map(|v| v.id) == self.host_doc && !self.has_twin(index)
+        let Some(id) = self.views.get(index).map(|v| v.id) else { return false };
+        self.files_locked && (self.live_window || self.host_doc == Some(id)) && !self.has_twin(index)
     }
 
     /// Save the document shown in tab `index`. Returns `true` if it was written now. When it has

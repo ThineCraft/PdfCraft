@@ -295,7 +295,10 @@ impl PdfCraftApp {
         } else {
             (tab_index + 1).min(self.views.len())
         };
-        self.views.insert(at, twin);
+        if let Err(why) = self.add_view(at, twin) {
+            self.notify(why);
+            return;
+        }
         self.active = Some(at);
     }
 

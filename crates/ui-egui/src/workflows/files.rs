@@ -544,6 +544,11 @@ impl PdfCraftApp {
             }
             return;
         }
+        // Asked before anything is deleted: the pages must not go with no tab to hold them.
+        if let Some(why) = self.second_tab_refusal() {
+            self.notify(why);
+            return;
+        }
         match self.session.extract(id, &pages) {
             Ok(bytes) => {
                 let message = if pages.len() == 1 {

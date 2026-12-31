@@ -37,7 +37,7 @@ impl PdfCraftApp {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn open_resolved_remote_link(&mut self, path: std::path::PathBuf, destination: pdfcraft_render::RemoteDestination) {
-        if let Some(why) = self.open_refusal(&path) {
+        if let Some(why) = self.second_tab_refusal().or_else(|| self.open_refusal(&path)) {
             self.notify(why);
             return;
         }
