@@ -23,38 +23,11 @@ pub mod gate {
     }
 }
 
-/// A page colour (`#rrggbb`) as egui's; grey when the page sent something else.
-pub fn colour(text: &str) -> egui::Color32 {
-    let hex = text.trim().trim_start_matches('#');
-    let channel = |at: usize| hex.get(at..at + 2).and_then(|c| u8::from_str_radix(c, 16).ok());
-    match (hex.len(), channel(0), channel(2), channel(4)) {
-        (6, Some(r), Some(g), Some(b)) => egui::Color32::from_rgb(r, g, b),
-        _ => egui::Color32::GRAY,
-    }
-}
+pub use pdfcraft_live::host::{hex, unhex};
 
-/// The page another person said they look at, from their presence note.
-pub fn presence_page(note: &str) -> Option<usize> {
-    let note: serde_json::Value = serde_json::from_str(note).ok()?;
-    note.get("page")?.as_u64().and_then(|page| usize::try_from(page).ok())
-}
-
-/// A SHA-256 as the page writes it: 64 lowercase hexadecimal digits.
-pub fn hex(hash: &[u8; 32]) -> String {
-    hash.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-/// A SHA-256 from the page, only in the form [`hex`] writes.
-pub fn unhex(text: &str) -> Option<[u8; 32]> {
-    let digits = text.as_bytes();
-    if digits.len() != 64 || !digits.iter().all(|d| d.is_ascii_digit() || (b'a'..=b'f').contains(d)) {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    for (byte, pair) in out.iter_mut().zip(digits.chunks(2)) {
-        *byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
-    }
-    Some(out)
+/// A colour the shared host read ([`pdfcraft_live::host::rgb`]) as egui's; grey for none.
+pub fn rgb_colour(rgb: Option<[u8; 3]>) -> egui::Color32 {
+    rgb.map_or(egui::Color32::GRAY, |[r, g, b]| egui::Color32::from_rgb(r, g, b))
 }
 
 #[cfg(test)]
@@ -84,8 +57,9 @@ mod tests {
 
     #[test]
     fn page_colours_and_presence_notes_are_read() {
-        assert_eq!(colour("#c83c3c"), egui::Color32::from_rgb(200, 60, 60));
-        assert_eq!(colour("red"), egui::Color32::GRAY);
+        use pdfcraft_live::host::{presence_page, rgb};
+        assert_eq!(rgb_colour(rgb("#c83c3c")), egui::Color32::from_rgb(200, 60, 60));
+        assert_eq!(rgb_colour(rgb("red")), egui::Color32::GRAY);
         assert_eq!(presence_page(r#"{"page":2,"selected":null,"tool":"select"}"#), Some(2));
         assert_eq!(presence_page("not json"), None);
     }
@@ -102,21 +76,17 @@ pub mod web {
     use eframe::wasm_bindgen::closure::Closure;
     use eframe::wasm_bindgen::{JsCast as _, JsValue};
     use live_seat::{
-        CrashNotes, LiveCore, LiveEditorMsg, LiveMsgError, LivePageMsg, LiveSeat, MAX_FRAME_BYTES, MAX_PEOPLE, PageBinaries, Refused, SeatError,
-        accepts_message, check_base_sizes, is_live_type, parse_page_msg,
+        CrashNotes, LiveCore, LiveEditorMsg, LiveMsgError, LivePageMsg, LiveSeat, MAX_FRAME_BYTES, MAX_PEOPLE, PageBinaries, accepts_message,
+        check_base_sizes, is_live_type, parse_page_msg,
     };
     use pdfcraft_engine::{DocId, Edit, Session};
     use pdfcraft_live::editor::HeldKind;
+    use pdfcraft_live::host::{self, HostRefusal, Seat, SeatHost};
     use pdfcraft_live::media::MAX_MEDIA_BYTES;
-    use pdfcraft_live::seat::{
-        MEDIA_TYPE, PdfSeatAdapter, media_fetched, media_stored, media_to_fetch, submit_edit, submit_recalculation, submit_undo, submit_upkeep,
-        take_media_puts,
-    };
+    use pdfcraft_live::seat::{MEDIA_TYPE, MediaPut, PdfSeatAdapter, media_fetched, media_stored};
     use pdfcraft_ui_egui::PdfCraftApp;
     use pdfcraft_ui_egui::live::{HeldMark, HeldWhat, LiveLink, LiveRefusal, OtherPlace};
     use serde_json::{Map, Value as Json};
-
-    type Seat = LiveSeat<PdfSeatAdapter>;
 
     /// PdfCraft's live message prefix (`pdfcraft:live-*`).
     const PREFIX: &str = "pdfcraft";
@@ -127,9 +97,6 @@ pub mod web {
     /// The scalar fields a live message may carry, besides `type`.
     const FIELDS: &[&str] = &["document", "format", "canEdit", "frame", "revision", "at"];
     const PERSON_FIELDS: &[&str] = &["participant", "name", "initials", "colour", "connected"];
-
-    /// The text of the editor's refusal for a command not available while editing together.
-    const NOT_AVAILABLE_TEXT: &str = "not available while editing together";
 
     /// The crash note in the frame's session storage. A storage failure is logged without content.
     pub struct SessionNotes;
@@ -211,59 +178,18 @@ pub mod web {
         /// runs a hidden tab without `ui`, and the seat must keep the session between calls to
         /// apply frames.
         pub fn during<T>(&self, app: &mut PdfCraftApp, call: impl FnOnce(&mut PdfCraftApp) -> T) -> T {
-            let now = now_ms();
-            self.send_due(now, submit_recalculation);
-            self.send_due(now, submit_upkeep);
-            self.send_media(now);
-            let mut shown = std::mem::take(&mut app.session);
-            let (before, result) = self.shared.core.during(&mut shown, now, |session| {
-                std::mem::swap(session, &mut app.session);
-                let live = self.shared.core.is_lent();
-                app.live = live.then(|| Box::new(WebLink(self.clone())) as Box<dyn LiveLink>);
-                app.files_locked = app.files_locked || live;
-                let result = call(app);
-                app.live = None;
-                std::mem::swap(session, &mut app.session);
-                result
-            });
-            app.session = shown;
-            self.post_all(&before);
-            result
-        }
-
-        /// Sends what is due without a screen action: what the form calculated, when the seat
-        /// asked this person to, and the release of holds after a quiet while.
-        fn send_due(&self, now: u64, due: fn(&mut Seat, u64) -> Result<Option<Vec<LiveEditorMsg>>, Refused>) {
-            let Ok(mut seat) = self.seat().try_borrow_mut() else { return };
-            match due(&mut seat, now) {
-                Ok(Some(out)) => {
-                    drop(seat);
-                    self.post_all(&out);
-                }
-                Ok(None) => {}
-                Err(refused) => {
-                    drop(seat);
-                    self.post_all(&refused.out);
-                }
-            }
-        }
-
-        /// Asks the page to upload this person's live media and to fetch what others added
-        /// (D520): ShareCraft's host answers with `live-media-stored` and `live-media`.
-        fn send_media(&self, now: u64) {
-            let (puts, fetches) = {
-                let Ok(mut seat) = self.seat().try_borrow_mut() else { return };
-                (take_media_puts(&mut seat), media_to_fetch(&mut seat, now))
-            };
-            for put in puts {
-                let array = js_sys::Uint8Array::from(put.bytes.as_slice());
-                let fields =
-                    [("sha256", JsValue::from(super::hex(&put.sha256))), ("mime", JsValue::from(MEDIA_TYPE)), ("bytes", array.clone().into())];
-                self.post_raw("live-media-put", &fields, Some(&array.buffer()));
-            }
-            for hash in fetches {
-                self.post_raw("live-media-get", &[("sha256", JsValue::from(super::hex(&hash)))], None);
-            }
+            host::lend(
+                self,
+                app,
+                |app| &mut app.session,
+                |app, live| {
+                    app.live = live.then(|| Box::new(WebLink(self.clone())) as Box<dyn LiveLink>);
+                    app.files_locked = app.files_locked || live;
+                    let result = call(app);
+                    app.live = None;
+                    result
+                },
+            )
         }
 
         /// Posts one message the seat does not make, `pdfcraft:<kind>`, moving `transfer`.
@@ -320,13 +246,6 @@ pub mod web {
             true
         }
 
-        /// Posts what the screen's own change produced.
-        pub fn post_all(&self, out: &[LiveEditorMsg]) {
-            for message in out {
-                self.post(message);
-            }
-        }
-
         fn hear(&self, data: &JsValue) {
             if self.hear_media(data) {
                 return;
@@ -364,107 +283,100 @@ pub mod web {
         }
     }
 
-    /// The screen's link to the seat. Each call moves the shown session into the seat and back,
-    /// and posts what it produced.
-    struct WebLink(LiveHost);
+    impl SeatHost for LiveHost {
+        fn core(&self) -> &LiveCore<PdfSeatAdapter> {
+            &self.shared.core
+        }
 
-    impl WebLink {
-        fn local(&self, session: &mut Session, call: impl FnOnce(&mut Seat, u64) -> Result<Vec<LiveEditorMsg>, Refused>) -> Result<(), LiveRefusal> {
-            let result = {
-                let mut seat = self.0.seat().try_borrow_mut().map_err(|_| LiveRefusal::Text("The document is busy; try again.".into()))?;
-                seat.with_session(session, |seat| call(seat, now_ms()))
-            };
-            match result {
-                Ok(out) => {
-                    self.0.post_all(&out);
-                    // A change that waits for its media asks for the upload now, not next frame.
-                    self.0.send_media(now_ms());
-                    Ok(())
-                }
-                Err(refused) => {
-                    // Frames the client's flush took go out with the refusal.
-                    self.0.post_all(&refused.out);
-                    Err(refusal(&refused.error))
-                }
+        fn now_ms(&self) -> u64 {
+            now_ms()
+        }
+
+        /// Posts what the seat produced.
+        fn post_all(&self, out: &[LiveEditorMsg]) {
+            for message in out {
+                self.post(message);
             }
+        }
+
+        /// Asks the page to upload this person's live media (D520): ShareCraft's host answers with
+        /// `live-media-stored`.
+        fn put_media(&self, put: MediaPut) {
+            let array = js_sys::Uint8Array::from(put.bytes.as_slice());
+            let fields = [("sha256", JsValue::from(super::hex(&put.sha256))), ("mime", JsValue::from(MEDIA_TYPE)), ("bytes", array.clone().into())];
+            self.post_raw("live-media-put", &fields, Some(&array.buffer()));
+        }
+
+        /// Asks the page for live media others added: answered with `live-media`.
+        fn get_media(&self, sha256: [u8; 32]) {
+            self.post_raw("live-media-get", &[("sha256", JsValue::from(super::hex(&sha256)))], None);
+        }
+
+        fn bases(&self) -> u64 {
+            self.shared.bases.get()
         }
     }
 
-    fn refusal(error: &SeatError) -> LiveRefusal {
-        match error {
-            SeatError::Editor(text) if text == NOT_AVAILABLE_TEXT => LiveRefusal::NotAvailable,
-            SeatError::Editor(text) => LiveRefusal::Text(text.clone()),
-            SeatError::Local(_) => LiveRefusal::Text("You can only view this document now.".into()),
-            SeatError::NotLive | SeatError::Client(_) => LiveRefusal::Text("The document is reconnecting; try again in a moment.".into()),
+    /// The screen's link to the seat ([`pdfcraft_live::host`] does the work, as on the desktop).
+    struct WebLink(LiveHost);
+
+    /// The shared refusal as the screen's.
+    fn refusal(refusal: HostRefusal) -> LiveRefusal {
+        match refusal {
+            HostRefusal::NotAvailable => LiveRefusal::NotAvailable,
+            HostRefusal::Text(text) => LiveRefusal::Text(text),
         }
     }
 
     impl LiveLink for WebLink {
         fn may_edit(&self) -> bool {
-            self.0.seat().try_borrow().is_ok_and(|seat| seat.may_edit())
+            host::may_edit(&self.0)
         }
 
         fn submit(&self, session: &mut Session, _id: DocId, edit: Edit) -> Result<(), LiveRefusal> {
-            self.local(session, |seat, now| submit_edit(seat, now, edit))
+            host::submit(&self.0, session, edit).map_err(refusal)
         }
 
         fn history(&self, session: &mut Session, _id: DocId, redo: bool) -> Result<(), LiveRefusal> {
-            self.local(session, |seat, now| submit_undo(seat, now, redo))
+            host::history(&self.0, session, redo).map_err(refusal)
         }
 
         fn others(&self) -> Vec<OtherPlace> {
-            let Ok(seat) = self.0.seat().try_borrow() else { return Vec::new() };
-            seat.others()
+            host::others(&self.0)
                 .into_iter()
-                .map(|other| OtherPlace {
-                    name: other.person.name.clone(),
-                    initials: other.person.initials.clone(),
-                    colour: super::colour(&other.person.colour),
-                    page: super::presence_page(&other.note),
-                })
+                .map(|place| OtherPlace { name: place.name, initials: place.initials, colour: super::rgb_colour(place.colour), page: place.page })
                 .collect()
         }
 
         fn holds(&self) -> Vec<HeldMark> {
-            // The seat's cache: while the screen runs, the room's session is lent to it.
-            let Ok(seat) = self.0.seat().try_borrow() else { return Vec::new() };
-            let people = seat.people();
-            seat.adapter()
-                .held()
-                .iter()
-                .map(|place| {
-                    let person = people.iter().find(|p| p.participant == place.participant);
-                    HeldMark {
-                        page: place.page,
-                        rect: place.rect,
-                        name: person.map_or_else(|| format!("Person {}", place.participant), |p| p.name.clone()),
-                        initials: person.map_or_else(|| place.participant.to_string(), |p| p.initials.clone()),
-                        colour: person.map_or(egui::Color32::GRAY, |p| super::colour(&p.colour)),
-                        what: match place.kind {
-                            HeldKind::Comment => HeldWhat::Comment,
-                            HeldKind::Field => HeldWhat::Field,
-                            HeldKind::Page => HeldWhat::PageContent,
-                            HeldKind::Document => HeldWhat::Document,
-                        },
-                    }
+            host::holds(&self.0)
+                .into_iter()
+                .map(|held| HeldMark {
+                    page: held.page,
+                    rect: held.rect,
+                    name: held.name,
+                    initials: held.initials,
+                    colour: super::rgb_colour(held.colour),
+                    what: match held.kind {
+                        HeldKind::Comment => HeldWhat::Comment,
+                        HeldKind::Field => HeldWhat::Field,
+                        HeldKind::Page => HeldWhat::PageContent,
+                        HeldKind::Document => HeldWhat::Document,
+                    },
                 })
                 .collect()
         }
 
         fn set_presence(&self, note: Option<String>) {
-            if let Ok(mut seat) = self.0.seat().try_borrow_mut() {
-                seat.adapter_mut().set_presence(note);
-            }
+            host::set_presence(&self.0, note);
         }
 
         fn document(&self) -> Option<(DocId, u64)> {
-            let seat = self.0.seat().try_borrow().ok()?;
-            seat.editor().map(|editor| (editor.doc(), self.0.shared.bases.get()))
+            host::document(&self.0)
         }
 
         fn changes(&self) -> u64 {
-            let Ok(seat) = self.0.seat().try_borrow() else { return 0 };
-            seat.editor().map_or(0, |editor| editor.changes())
+            host::changes(&self.0)
         }
     }
 

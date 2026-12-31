@@ -12,6 +12,7 @@ pub mod diff;
 pub mod editor;
 pub mod entry;
 pub mod holds;
+pub mod host;
 pub mod ids;
 pub mod lists;
 pub mod media;

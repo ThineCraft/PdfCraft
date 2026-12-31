@@ -18,13 +18,11 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::Duration;
 
-use live_seat::{CrashNotes, LiveCore, LiveEditorMsg, LivePageMsg, LiveSeat, PagePerson, Refused, SeatAdapter as _, SeatError};
+use live_seat::{CrashNotes, LiveCore, LiveEditorMsg, LivePageMsg, LiveSeat, PagePerson, SeatAdapter as _};
 use pdfcraft_engine::{DocId, Edit, Session};
 use pdfcraft_live::editor::HeldKind;
-use pdfcraft_live::seat::{
-    MEDIA_TYPE, PdfSeatAdapter, media_fetched, media_stored, media_to_fetch, submit_edit, submit_recalculation, submit_undo, submit_upkeep,
-    take_media_puts,
-};
+use pdfcraft_live::host::{self, HostRefusal, Seat, SeatHost, hex, unhex};
+use pdfcraft_live::seat::{MEDIA_TYPE, MediaPut, PdfSeatAdapter, media_fetched, media_stored};
 use pdfcraft_ui_egui::PdfCraftApp;
 use pdfcraft_ui_egui::live::{HeldMark, HeldWhat, LiveLink, LiveRefusal, OtherPlace};
 use serde_json::Value as Json;
@@ -34,18 +32,12 @@ use super::socket::{self, Command, ConnectPipe, Dial, Event, Worker};
 use super::strip::{LiveState, Why};
 use super::transfer::{CheckpointJob, HashJob, Transfer};
 
-type Seat = LiveSeat<PdfSeatAdapter>;
-/// What sends work that falls due without a screen action.
-type Due = fn(&mut Seat, u64) -> Result<Option<Vec<LiveEditorMsg>>, Refused>;
-
 /// How long joining may take before the window gives up and unlocks.
 pub const JOIN_LIMIT_MS: u64 = 15_000;
 /// How long a closing window waits for the room's thread to leave.
 const LEAVE_WAIT: Duration = Duration::from_secs(2);
 /// How soon to look again while the pipe is busy and has to be closed.
 const CLOSING_WAIT: Duration = Duration::from_millis(50);
-/// The text of the editor's refusal for a command not available while editing together.
-const NOT_AVAILABLE_TEXT: &str = "not available while editing together";
 
 /// What the room needs besides the address: DriveCraft's pipe, the socket, the HTTP calls and the
 /// crash notes. Stand-ins in tests.
@@ -164,6 +156,46 @@ impl Shared {
         let _ = self.commands.send(command);
     }
 
+    /// Whether leaving now would lose a change of this person's: changes the room has not
+    /// confirmed go out with the leave, except while offline, or behind a picture the room does
+    /// not keep yet.
+    fn would_lose(&self, seat: &Seat) -> bool {
+        let uploading = !self.uploading.borrow().is_empty();
+        uploading || (seat.waiting() > 0 && (!self.connected.get() || seat.offline()))
+    }
+
+    /// The person's Save: the room stores the document on its own. False when a change cannot
+    /// reach it now.
+    fn save(&self) -> bool {
+        self.save_asked.set(true);
+        self.saved_shown.set(false);
+        self.ctx.request_repaint();
+        self.seat().try_borrow().is_ok_and(|seat| !self.would_lose(&seat))
+    }
+}
+
+impl SeatHost for Shared {
+    fn core(&self) -> &LiveCore<PdfSeatAdapter> {
+        &self.core
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.now_ms.get()
+    }
+
+    fn put_media(&self, put: MediaPut) {
+        self.uploading.borrow_mut().insert(hex(&put.sha256));
+        self.send(Command::MediaPut { sha256: hex(&put.sha256), mime: MEDIA_TYPE.to_string(), bytes: Arc::new(put.bytes) });
+    }
+
+    fn get_media(&self, sha256: [u8; 32]) {
+        self.send(Command::MediaGet { sha256: hex(&sha256) });
+    }
+
+    fn bases(&self) -> u64 {
+        self.bases.get()
+    }
+
     fn post_all(&self, out: &[LiveEditorMsg]) {
         for message in out {
             match message {
@@ -200,51 +232,6 @@ impl Shared {
                 LiveEditorMsg::State { .. } => {}
             }
         }
-    }
-
-    /// Sends what is due without a screen action: what the form calculated, when the seat asked
-    /// this person to, and the release of holds after a quiet while.
-    fn send_due(&self, now: u64, due: Due) {
-        let Ok(mut seat) = self.seat().try_borrow_mut() else { return };
-        let out = match due(&mut seat, now) {
-            Ok(Some(out)) => out,
-            Ok(None) => return,
-            Err(refused) => refused.out,
-        };
-        drop(seat);
-        self.post_all(&out);
-    }
-
-    /// Gives the room this person's live media to keep, and asks for what others added (D520).
-    fn send_media(&self, now: u64) {
-        let (puts, fetches) = {
-            let Ok(mut seat) = self.seat().try_borrow_mut() else { return };
-            (take_media_puts(&mut seat), media_to_fetch(&mut seat, now))
-        };
-        for put in puts {
-            self.uploading.borrow_mut().insert(hex(&put.sha256));
-            self.send(Command::MediaPut { sha256: hex(&put.sha256), mime: MEDIA_TYPE.to_string(), bytes: Arc::new(put.bytes) });
-        }
-        for hash in fetches {
-            self.send(Command::MediaGet { sha256: hex(&hash) });
-        }
-    }
-
-    /// Whether leaving now would lose a change of this person's: changes the room has not
-    /// confirmed go out with the leave, except while offline, or behind a picture the room does
-    /// not keep yet.
-    fn would_lose(&self, seat: &Seat) -> bool {
-        let uploading = !self.uploading.borrow().is_empty();
-        uploading || (seat.waiting() > 0 && (!self.connected.get() || seat.offline()))
-    }
-
-    /// The person's Save: the room stores the document on its own. False when a change cannot
-    /// reach it now.
-    fn save(&self) -> bool {
-        self.save_asked.set(true);
-        self.saved_shown.set(false);
-        self.ctx.request_repaint();
-        self.seat().try_borrow().is_ok_and(|seat| !self.would_lose(&seat))
     }
 }
 
@@ -611,31 +598,25 @@ impl Room {
         if self.mode != Mode::Joined {
             return call(app);
         }
-        let now = self.shared.now_ms.get();
-        self.shared.send_due(now, submit_recalculation);
-        self.shared.send_due(now, submit_upkeep);
-        self.shared.send_media(now);
-        let mut shown = std::mem::take(&mut app.session);
-        let (before, result) = self.shared.core.during(&mut shown, now, |session| {
-            std::mem::swap(session, &mut app.session);
-            let lent = self.shared.core.is_lent();
-            let kept = app.live.take();
-            if lent {
-                app.live = Some(Box::new(DesktopLink(Rc::clone(&self.shared))));
-            } else {
-                app.live = kept;
-            }
-            let result = call(app);
-            if lent {
-                // Outside the call nothing reaches the room's document: the read-only link again.
-                app.live = Some(Box::<super::ReadOnlyLink>::default());
-            }
-            std::mem::swap(session, &mut app.session);
-            result
-        });
-        app.session = shown;
-        self.shared.post_all(&before);
-        result
+        host::lend(
+            &*self.shared,
+            app,
+            |app| &mut app.session,
+            |app, lent| {
+                let kept = app.live.take();
+                if lent {
+                    app.live = Some(Box::new(DesktopLink(Rc::clone(&self.shared))));
+                } else {
+                    app.live = kept;
+                }
+                let result = call(app);
+                if lent {
+                    // Outside the call nothing reaches the room's document: the read-only link again.
+                    app.live = Some(Box::<super::ReadOnlyLink>::default());
+                }
+                result
+            },
+        )
     }
 
     /// The window is closing: leaves the room and releases DriveCraft's hold, waiting a short
@@ -669,140 +650,71 @@ impl Drop for Room {
 /// and back, and sends what it produced.
 struct DesktopLink(Rc<Shared>);
 
-impl DesktopLink {
-    fn local(&self, session: &mut Session, call: impl FnOnce(&mut Seat, u64) -> Result<Vec<LiveEditorMsg>, Refused>) -> Result<(), LiveRefusal> {
-        let now = self.0.now_ms.get();
-        let result = {
-            let mut seat = self.0.seat().try_borrow_mut().map_err(|_| LiveRefusal::Text("The document is busy; try again.".into()))?;
-            seat.with_session(session, |seat| call(seat, now))
-        };
-        match result {
-            Ok(out) => {
-                self.0.post_all(&out);
-                // A change that waits for its media asks for the upload now, not next frame.
-                self.0.send_media(now);
-                Ok(())
-            }
-            Err(refused) => {
-                self.0.post_all(&refused.out);
-                Err(refusal(&refused.error))
-            }
-        }
+/// The shared refusal ([`host::HostRefusal`]) as the screen's.
+fn refusal(refusal: HostRefusal) -> LiveRefusal {
+    match refusal {
+        HostRefusal::NotAvailable => LiveRefusal::NotAvailable,
+        HostRefusal::Text(text) => LiveRefusal::Text(text),
     }
 }
 
-fn refusal(error: &SeatError) -> LiveRefusal {
-    match error {
-        SeatError::Editor(text) if text == NOT_AVAILABLE_TEXT => LiveRefusal::NotAvailable,
-        SeatError::Editor(text) => LiveRefusal::Text(text.clone()),
-        SeatError::Local(_) => LiveRefusal::Text("You can only view this document now.".into()),
-        SeatError::NotLive | SeatError::Client(_) => LiveRefusal::Text("The document is reconnecting; try again in a moment.".into()),
-    }
+/// A room colour as egui's; grey when the room gave none.
+fn colour(rgb: Option<[u8; 3]>) -> egui::Color32 {
+    rgb.map_or(egui::Color32::GRAY, |[r, g, b]| egui::Color32::from_rgb(r, g, b))
 }
 
 impl LiveLink for DesktopLink {
     fn may_edit(&self) -> bool {
-        self.0.seat().try_borrow().is_ok_and(|seat| seat.may_edit())
+        host::may_edit(&*self.0)
     }
 
     fn submit(&self, session: &mut Session, _id: DocId, edit: Edit) -> Result<(), LiveRefusal> {
-        self.local(session, |seat, now| submit_edit(seat, now, edit))
+        host::submit(&*self.0, session, edit).map_err(refusal)
     }
 
     fn history(&self, session: &mut Session, _id: DocId, redo: bool) -> Result<(), LiveRefusal> {
-        self.local(session, |seat, now| submit_undo(seat, now, redo))
+        host::history(&*self.0, session, redo).map_err(refusal)
     }
 
     fn others(&self) -> Vec<OtherPlace> {
-        let Ok(seat) = self.0.seat().try_borrow() else { return Vec::new() };
-        seat.others()
+        host::others(&*self.0)
             .into_iter()
-            .map(|other| OtherPlace {
-                name: other.person.name.clone(),
-                initials: other.person.initials.clone(),
-                colour: colour(&other.person.colour),
-                page: presence_page(&other.note),
-            })
+            .map(|place| OtherPlace { name: place.name, initials: place.initials, colour: colour(place.colour), page: place.page })
             .collect()
     }
 
     fn holds(&self) -> Vec<HeldMark> {
-        // The seat's cache: while the screen runs, the room's session is lent to it.
-        let Ok(seat) = self.0.seat().try_borrow() else { return Vec::new() };
-        let people = seat.people();
-        seat.adapter()
-            .held()
-            .iter()
-            .map(|place| {
-                let person = people.iter().find(|p| p.participant == place.participant);
-                HeldMark {
-                    page: place.page,
-                    rect: place.rect,
-                    name: person.map_or_else(|| format!("Person {}", place.participant), |p| p.name.clone()),
-                    initials: person.map_or_else(|| place.participant.to_string(), |p| p.initials.clone()),
-                    colour: person.map_or(egui::Color32::GRAY, |p| colour(&p.colour)),
-                    what: match place.kind {
-                        HeldKind::Comment => HeldWhat::Comment,
-                        HeldKind::Field => HeldWhat::Field,
-                        HeldKind::Page => HeldWhat::PageContent,
-                        HeldKind::Document => HeldWhat::Document,
-                    },
-                }
+        host::holds(&*self.0)
+            .into_iter()
+            .map(|held| HeldMark {
+                page: held.page,
+                rect: held.rect,
+                name: held.name,
+                initials: held.initials,
+                colour: colour(held.colour),
+                what: match held.kind {
+                    HeldKind::Comment => HeldWhat::Comment,
+                    HeldKind::Field => HeldWhat::Field,
+                    HeldKind::Page => HeldWhat::PageContent,
+                    HeldKind::Document => HeldWhat::Document,
+                },
             })
             .collect()
     }
 
     fn set_presence(&self, note: Option<String>) {
-        if let Ok(mut seat) = self.0.seat().try_borrow_mut() {
-            seat.adapter_mut().set_presence(note);
-        }
+        host::set_presence(&*self.0, note);
     }
 
     fn document(&self) -> Option<(DocId, u64)> {
-        let seat = self.0.seat().try_borrow().ok()?;
-        seat.editor().map(|editor| (editor.doc(), self.0.bases.get()))
+        host::document(&*self.0)
     }
 
     fn changes(&self) -> u64 {
-        let Ok(seat) = self.0.seat().try_borrow() else { return 0 };
-        seat.editor().map_or(0, pdfcraft_live::editor::PdfLiveEditor::changes)
+        host::changes(&*self.0)
     }
 
     fn unsaved(&self) -> bool {
         self.0.seat().try_borrow().is_ok_and(|seat| self.0.would_lose(&seat))
     }
-}
-
-/// A room colour (`#rrggbb`) as egui's; grey for anything else.
-fn colour(text: &str) -> egui::Color32 {
-    let hex = text.trim().trim_start_matches('#');
-    let channel = |at: usize| hex.get(at..at + 2).and_then(|c| u8::from_str_radix(c, 16).ok());
-    match (hex.len(), channel(0), channel(2), channel(4)) {
-        (6, Some(r), Some(g), Some(b)) => egui::Color32::from_rgb(r, g, b),
-        _ => egui::Color32::GRAY,
-    }
-}
-
-/// The page another person said they look at, from their presence note.
-fn presence_page(note: &str) -> Option<usize> {
-    let note: Json = serde_json::from_str(note).ok()?;
-    note.get("page")?.as_u64().and_then(|page| usize::try_from(page).ok())
-}
-
-/// A SHA-256 as the room names it: 64 lowercase hexadecimal digits.
-fn hex(hash: &[u8; 32]) -> String {
-    hash.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-/// A SHA-256 from the room, only in the form [`hex`] writes.
-fn unhex(text: &str) -> Option<[u8; 32]> {
-    let digits = text.as_bytes();
-    if digits.len() != 64 || !digits.iter().all(|d| d.is_ascii_digit() || (b'a'..=b'f').contains(d)) {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    for (byte, pair) in out.iter_mut().zip(digits.chunks(2)) {
-        *byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
-    }
-    Some(out)
 }
