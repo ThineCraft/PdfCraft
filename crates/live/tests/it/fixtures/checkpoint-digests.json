@@ -1,0 +1,14 @@
+{
+  "before_redaction": {
+    "bytes": 104112,
+    "checkpoint": "1be66ac4f9aa2c36f28390372014642f5bd6cf2f2589b0c630efa895bb614aee",
+    "fingerprint": "cba7a752e5f95135f980169e39f91b5955519589978b06e832708f0540b728a0",
+    "session_data": "0f7a2c3b2f484d65911660fdbee04e34a72abd68a5ce2229840d6fe2eebfe84c"
+  },
+  "end": {
+    "bytes": 90364,
+    "checkpoint": "d8309dc97e487efcd94e7d2f043415ddf0edc36129c7649fe4b8fd3931c6d4d0",
+    "fingerprint": "817b737e0ebe5439176123873098296cb6adfbcbbe20f3f851aead887761e75d",
+    "session_data": "74fd7f958f1d1622d88a13646188bc96f94ab693096340ccc470590282ace79d"
+  }
+}

@@ -2,6 +2,7 @@
 
 mod body;
 mod checkpoint;
+mod digests;
 mod editors;
 mod holds;
 mod ids;

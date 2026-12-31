@@ -2,13 +2,13 @@
 //!
 //! The form is strict (unknown keys are refused) and canonical (an object has exactly one body,
 //! so equal objects give equal JSON on every editor), and it round-trips exactly: dictionary
-//! order, string spelling (literal or hex), real numbers to the bit and stream data as stored.
+//! order, string spelling (literal or hex, as a save writes it), real numbers to the bit and stream data as stored.
 //! Stream data travels inline up to [`INLINE_STREAM_MAX`]; above that the body names it by
 //! SHA-256 and the bytes go through the room's live media.
 
 use base64::Engine as _;
 use collab_live::ids::LiveId;
-use pdfcraft_cos::{Dict, Object, PdfString, Stream};
+use pdfcraft_cos::{Dict, Object, PdfString, Stream, serialize};
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
@@ -236,7 +236,9 @@ fn encode_at(object: &Object, ids: &IdTable, depth: usize) -> Result<Body, BodyE
         Object::Real(r) if !r.is_finite() => Body::Int(0),
         Object::Real(r) if r.fract() == 0.0 && r.abs() <= f64::from(i32::MAX) => Body::Int(i64::from(*r as i32)),
         Object::Real(r) => Body::Real(format!("{:016x}", r.to_bits())),
-        Object::String(s) if s.hex => Body::Hex(Text(s.bytes.clone())),
+        // As the writer spells it, for the same reason: it writes a mostly binary literal string
+        // (UTF-16 text, say) in hexadecimal.
+        Object::String(s) if s.hex || written_in_hex(object) => Body::Hex(Text(s.bytes.clone())),
         Object::String(s) => Body::Str(Text(s.bytes.clone())),
         Object::Name(n) => Body::Name(Text(n.clone())),
         Object::Array(items) => Body::Array(items.iter().map(|o| encode_at(o, ids, depth + 1)).collect::<Result<_, _>>()?),
@@ -263,6 +265,13 @@ fn encode_at(object: &Object, ids: &IdTable, depth: usize) -> Result<Body, BodyE
         }
         Object::Ref(reference) => Body::Ref(ids.id_of(*reference).ok_or(BodyError::UnknownObject(reference.num))?),
     })
+}
+
+/// Whether a save writes the string `object` as `<…>`.
+fn written_in_hex(object: &Object) -> bool {
+    let mut out = Vec::new();
+    serialize(object, &mut out);
+    out.first() == Some(&b'<')
 }
 
 /// The object `body` describes, its identities read as this editor's references, its large
