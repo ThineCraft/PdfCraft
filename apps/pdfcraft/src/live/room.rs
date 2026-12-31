@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::Duration;
 
 use live_seat::{CrashNotes, LiveCore, LiveEditorMsg, LivePageMsg, LiveSeat, PagePerson, SeatAdapter as _};
-use pdfcraft_engine::{DocId, Edit, Session};
+use pdfcraft_engine::{DocId, Edit, Session, SignatureSetup};
 use pdfcraft_live::editor::HeldKind;
 use pdfcraft_live::host::{self, HostRefusal, Seat, SeatHost, hex, unhex};
 use pdfcraft_live::seat::{MEDIA_TYPE, MediaPut, PdfSeatAdapter, media_fetched, media_stored};
@@ -143,6 +143,9 @@ struct Shared {
     saved_shown: Cell<bool>,
     /// Pictures given to the room to keep and not answered for: their entries wait for them.
     uploading: RefCell<BTreeSet<String>>,
+    /// The person's trust store and captions, as last seen in the shown session: every base the
+    /// seat opens gets them (D598), so trusting a signer while live outlasts a reload.
+    signatures: Rc<RefCell<SignatureSetup>>,
     ctx: egui::Context,
 }
 
@@ -321,7 +324,7 @@ pub struct Room {
 
 impl Room {
     /// Starts joining the room at `address`.
-    pub fn start(address: Address, ctx: &egui::Context, connection: Connection) -> Self {
+    pub fn start(address: Address, ctx: &egui::Context, connection: Connection, signatures: SignatureSetup) -> Self {
         let Connection { connect, dial, transfer, notes } = connection;
         let pipe = PipeHold::default();
         let repaint = ctx.clone();
@@ -335,7 +338,10 @@ impl Room {
                 (Worker { commands, events }, true)
             }
         };
-        let seat = LiveSeat::new(PdfSeatAdapter::new(""), notes);
+        let signatures = Rc::new(RefCell::new(signatures));
+        let setup = Rc::clone(&signatures);
+        let adapter = PdfSeatAdapter::new("").with_session_setup(Box::new(move |session| session.use_signature_setup(&setup.borrow())));
+        let seat = LiveSeat::new(adapter, notes);
         let shared = Rc::new(Shared {
             core: LiveCore::new(seat),
             commands: worker.commands,
@@ -347,6 +353,7 @@ impl Room {
             save_asked: Cell::new(false),
             saved_shown: Cell::new(false),
             uploading: RefCell::default(),
+            signatures,
             ctx: ctx.clone(),
         });
         Self {
@@ -449,6 +456,8 @@ impl Room {
                     // A thread that ended without releasing has died; its pipe goes with it.
                     if !self.released {
                         self.released = true;
+                        // Nothing more goes out: what the room has not confirmed is lost here.
+                        self.shared.connected.set(false);
                         self.end(LiveState::NotLive(Why::Other));
                     }
                     break;
@@ -576,14 +585,25 @@ impl Room {
             return;
         }
         self.mode = Mode::Ending(state);
-        // Before the seat leaves, which sends what it can.
-        self.lost_work = self.shared.seat().try_borrow().is_ok_and(|seat| self.shared.would_lose(&seat));
+        // Before the seat leaves. The leave may still send what waits, but the room is over and
+        // confirms nothing more: whatever it has not confirmed is only in this window now.
+        let waiting = match self.shared.seat().try_borrow() {
+            Ok(seat) => seat.waiting() > 0,
+            Err(_) => true,
+        };
+        self.lost_work = waiting || !self.shared.uploading.borrow().is_empty();
         self.shared.save_asked.set(false);
         self.shared.saved_shown.set(false);
         let out = self.shared.core.hear(LivePageMsg::Stop, self.shared.now_ms.get());
         self.shared.post_all(&out);
         self.shared.send(Command::Leave);
         self.shared.over.set(None);
+    }
+
+    /// The seat, for tests to look at.
+    #[cfg(test)]
+    pub fn seat(&self) -> std::cell::Ref<'_, Seat> {
+        self.shared.seat().borrow()
     }
 
     /// The session the room's document was in, unshared, once the room stopped.
@@ -611,6 +631,8 @@ impl Room {
                 }
                 let result = call(app);
                 if lent {
+                    // What the person trusts now, for the next base: the trust store is theirs.
+                    *self.shared.signatures.borrow_mut() = app.session.signature_setup();
                     // Outside the call nothing reaches the room's document: the read-only link again.
                     app.live = Some(Box::<super::ReadOnlyLink>::default());
                 }

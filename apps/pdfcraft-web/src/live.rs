@@ -23,8 +23,6 @@ pub mod gate {
     }
 }
 
-pub use pdfcraft_live::host::{hex, unhex};
-
 /// A colour the shared host read ([`pdfcraft_live::host::rgb`]) as egui's; grey for none.
 pub fn rgb_colour(rgb: Option<[u8; 3]>) -> egui::Color32 {
     rgb.map_or(egui::Color32::GRAY, |[r, g, b]| egui::Color32::from_rgb(r, g, b))
@@ -33,6 +31,7 @@ pub fn rgb_colour(rgb: Option<[u8; 3]>) -> egui::Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pdfcraft_live::host::{hex, unhex};
 
     #[test]
     fn hashes_go_to_the_page_as_lowercase_hex_and_back() {
@@ -220,7 +219,7 @@ pub mod web {
             if !stored && kind != format!("{PREFIX}:live-media") {
                 return false;
             }
-            let hash = field(data, "sha256").and_then(|value| value.as_string()).and_then(|text| super::unhex(&text));
+            let hash = field(data, "sha256").and_then(|value| value.as_string()).and_then(|text| pdfcraft_live::host::unhex(&text));
             let Some(hash) = hash else {
                 log::warn!("live: a media answer without its hash was refused");
                 return true;
@@ -303,13 +302,17 @@ pub mod web {
         /// `live-media-stored`.
         fn put_media(&self, put: MediaPut) {
             let array = js_sys::Uint8Array::from(put.bytes.as_slice());
-            let fields = [("sha256", JsValue::from(super::hex(&put.sha256))), ("mime", JsValue::from(MEDIA_TYPE)), ("bytes", array.clone().into())];
+            let fields = [
+                ("sha256", JsValue::from(pdfcraft_live::host::hex(&put.sha256))),
+                ("mime", JsValue::from(MEDIA_TYPE)),
+                ("bytes", array.clone().into()),
+            ];
             self.post_raw("live-media-put", &fields, Some(&array.buffer()));
         }
 
         /// Asks the page for live media others added: answered with `live-media`.
         fn get_media(&self, sha256: [u8; 32]) {
-            self.post_raw("live-media-get", &[("sha256", JsValue::from(super::hex(&sha256)))], None);
+            self.post_raw("live-media-get", &[("sha256", JsValue::from(pdfcraft_live::host::hex(&sha256)))], None);
         }
 
         fn bases(&self) -> u64 {

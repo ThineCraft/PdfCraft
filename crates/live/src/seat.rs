@@ -59,7 +59,13 @@ pub struct PdfSeatAdapter {
     action_floor: u64,
     /// Live media going up and coming down (D520).
     media: MediaTraffic,
+    /// What the host does to every session it opens a base in (D598).
+    setup: Option<SessionSetup>,
 }
+
+/// What a host does to each session the room's document is opened in, before it is opened: the
+/// desktop gives it the person's trust store, so signatures are judged as in their own windows.
+pub type SessionSetup = Box<dyn Fn(&mut Session)>;
 
 /// A change waiting for its live media to be stored before it is sent (D520).
 struct Parked {
@@ -115,7 +121,24 @@ impl PdfSeatAdapter {
             held: Vec::new(),
             action_floor: 0,
             media: MediaTraffic::default(),
+            setup: None,
         }
+    }
+
+    /// Runs `setup` on every session a base is opened in, before the base is opened (D598).
+    #[must_use]
+    pub fn with_session_setup(mut self, setup: SessionSetup) -> Self {
+        self.setup = Some(setup);
+        self
+    }
+
+    /// A new session for a base, as the host sets it up.
+    fn session(&self) -> Session {
+        let mut session = Session::new();
+        if let Some(setup) = &self.setup {
+            setup(&mut session);
+        }
+        session
     }
 
     /// The room's document, from the page's start message: it names the comments made here.
@@ -210,10 +233,10 @@ impl SeatAdapter for PdfSeatAdapter {
         // A new editor makes its identities under the number the room gives it next.
         self.placed = None;
         let editor = match base {
-            BaseKind::Empty => PdfLiveEditor::open(Session::new(), FILE_NAME, blank()?, &self.document),
-            BaseKind::File { bytes } => PdfLiveEditor::open(Session::new(), FILE_NAME, Arc::new(bytes.to_vec()), &self.document),
+            BaseKind::Empty => PdfLiveEditor::open(self.session(), FILE_NAME, blank()?, &self.document),
+            BaseKind::File { bytes } => PdfLiveEditor::open(self.session(), FILE_NAME, Arc::new(bytes.to_vec()), &self.document),
             BaseKind::Checkpoint { bytes, session_data, .. } => {
-                PdfLiveEditor::open_checkpoint(Session::new(), FILE_NAME, Arc::new(bytes.to_vec()), session_data, &self.document)
+                PdfLiveEditor::open_checkpoint(self.session(), FILE_NAME, Arc::new(bytes.to_vec()), session_data, &self.document)
             }
         };
         editor.map_err(|e| e.to_string())

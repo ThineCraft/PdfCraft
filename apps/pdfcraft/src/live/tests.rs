@@ -303,26 +303,29 @@ struct Fakes {
     released: Arc<AtomicBool>,
     /// DriveCraft's pipe was asked for at all.
     connected: Arc<AtomicBool>,
+    /// The room's HTTP side: its stored file and live media.
+    transfer: Arc<FakeTransfer>,
 }
 
 /// A connection to stand-ins: DriveCraft refusing with `refuse` or giving passes, a room whose
-/// stored file is `PDF`, and crash notes in `data`.
-fn connection(refuse: Option<PassError>, data: &Path) -> (Connection, Fakes) {
+/// stored file is `base`, and crash notes in `data`.
+fn connection(refuse: Option<PassError>, data: &Path, base: &[u8]) -> (Connection, Fakes) {
     captured();
     let room: Arc<Mutex<RoomState>> = Arc::default();
     let (asked, released, connected) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
     let pipe = FakePipe { refuse: Arc::new(Mutex::new(refuse)), asked: Arc::clone(&asked), released: Arc::clone(&released) };
     let opened = Arc::clone(&connected);
+    let transfer = Arc::new(FakeTransfer::storing(base));
     let connection = Connection {
         connect: Box::new(move || {
             opened.store(true, Ordering::SeqCst);
             Ok(Box::new(pipe) as Box<dyn PassSource>)
         }),
         dial: fake_dial(&room),
-        transfer: Arc::new(FakeTransfer::storing(PDF)),
+        transfer: Arc::clone(&transfer) as Arc<dyn super::transfer::Transfer>,
         notes: Arc::new(super::notes::FileNotes::in_data_folder(data.to_path_buf())),
     };
-    (connection, Fakes { room, asked, released, connected })
+    (connection, Fakes { room, asked, released, connected, transfer })
 }
 
 /// The room's answer to the join, with the stored revision `r1` as the base.
@@ -346,9 +349,14 @@ fn joining(folder: &Folder, instance: Option<&Server>, refuse: Option<PassError>
     joining_with(folder, instance, refuse, test_app())
 }
 
-fn joining_with(folder: &Folder, instance: Option<&Server>, refuse: Option<PassError>, mut app: PdfCraftApp) -> Joining {
+fn joining_with(folder: &Folder, instance: Option<&Server>, refuse: Option<PassError>, app: PdfCraftApp) -> Joining {
+    joining_on(folder, instance, refuse, app, PDF)
+}
+
+/// Joining a room whose stored file is `base`.
+fn joining_on(folder: &Folder, instance: Option<&Server>, refuse: Option<PassError>, mut app: PdfCraftApp, base: &[u8]) -> Joining {
     let ctx = egui::Context::default();
-    let (connection, fakes) = connection(refuse, &folder.dir);
+    let (connection, fakes) = connection(refuse, &folder.dir, base);
     let mut host = LiveHost::locked(&mut app, &folder.live, false, instance, folder.root());
     let clock = host.test_clock();
     let target = LiveTarget { address: Address::parse(ADDRESS).unwrap(), path: folder.live.clone() };
@@ -496,10 +504,14 @@ impl Joining {
     /// The room sends the window's own entries back, numbered from 1: that confirms them.
     /// Returns how many there are.
     fn confirm(&self) -> u64 {
+        self.confirm_after(0)
+    }
+
+    /// The window's own entries back, numbered after `seq`; returns the last number.
+    fn confirm_after(&self, mut seq: u64) -> u64 {
         let heard = self.fakes.room.lock().unwrap().heard.clone();
         let sent: Vec<serde_json::Value> = heard.iter().filter_map(|frame| serde_json::from_str(frame).ok()).collect();
         let client = sent.iter().find(|frame| frame["type"] == "live_join").unwrap()["client"].clone();
-        let mut seq = 0_u64;
         let mut room = self.fakes.room.lock().unwrap();
         for entry in sent.iter().filter(|frame| frame["type"] == "entry") {
             seq += 1;
@@ -694,6 +706,322 @@ fn engine_mismatch_shows_version_text_and_stops() {
     let dials = w.fakes.room.lock().unwrap().dials;
     w.linger();
     assert_eq!(w.fakes.room.lock().unwrap().dials, dials, "no reconnecting");
+}
+
+// ---- the room's work on the desktop: others' changes, calculations, media, trust, restarts ----
+
+use pdfcraft_engine::{FieldValue, NewAnnotation, NoteIcon, Shape, SignatureStatus, Style};
+use pdfcraft_live::host::hex;
+
+use super::transport_tests::{DOC, KILL_THREAD};
+
+/// What someone else in the room, participant `participant` on the stored file `base`, sends for
+/// each of `edits`, every one made before they saw anything: the payloads, and the live media they
+/// need, by hash.
+fn others_edits(base: &[u8], participant: u32, edits: Vec<Edit>) -> (Vec<String>, Vec<(String, Vec<u8>)>) {
+    use live_seat::{LiveEditorMsg, LivePageMsg, LiveSeat, PageBase, SeatAdapter};
+    use pdfcraft_live::seat::{PdfSeatAdapter, media_stored, submit_edit, take_media_puts};
+    let mut seat = LiveSeat::new(PdfSeatAdapter::new(DOC), Arc::new(super::NoNotes));
+    let format = seat.adapter().format().to_string();
+    seat.handle(LivePageMsg::Start { document: DOC.into(), format, can_edit: true }, 1);
+    seat.handle(LivePageMsg::Open, 2);
+    for frame in joined_frames(participant) {
+        seat.handle(LivePageMsg::Frame(frame), 3);
+    }
+    seat.handle(LivePageMsg::Base(PageBase { revision: Some("r1".into()), at: 0, bytes: base.to_vec(), session_data: None, stamp: None }), 4);
+    let (mut payloads, mut media) = (Vec::new(), Vec::new());
+    for edit in edits {
+        let mut out = submit_edit(&mut seat, 10, edit).expect("the change is made");
+        for put in take_media_puts(&mut seat) {
+            media.push((hex(&put.sha256), put.bytes.clone()));
+            out.extend(media_stored(&mut seat, 11, put.sha256, true));
+        }
+        out.extend(seat.handle(LivePageMsg::Tick, 2_000));
+        payloads.extend(out.iter().filter_map(|message| match message {
+            LiveEditorMsg::Send(frame) => {
+                let frame: serde_json::Value = serde_json::from_str(frame).ok()?;
+                (frame["type"] == "entry").then(|| frame["payload"].as_str().map(str::to_string)).flatten()
+            }
+            _ => None,
+        }));
+    }
+    (payloads, media)
+}
+
+/// A comment on the first page.
+fn note(text: &str) -> Edit {
+    let shape = Shape::Note { at: [50.0, 50.0], icon: NoteIcon::Comment };
+    Edit::AddAnnotation(NewAnnotation { page: 0, style: Style::default_for(&shape), shape, contents: text.into(), author: "Ann".into() })
+}
+
+/// Bytes no filter shrinks under the inline limit, so they travel as live media.
+fn noise(len: usize, seed: u64) -> Vec<u8> {
+    let mut x = 0x9E37_79B9_7F4A_7C15_u64 ^ seed;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x.to_le_bytes()[3]
+        })
+        .collect()
+}
+
+fn attachment(bytes: Vec<u8>) -> Edit {
+    Edit::AddAttachment { name: "photo.bin".into(), bytes, description: None, mime: None }
+}
+
+/// One page with fields `a`, `b` and `total`, which the form calculates as a + b.
+fn sum_form() -> Vec<u8> {
+    let text = |name: &str, y: u32, aa: &str| {
+        format!("<< /Type /Annot /Subtype /Widget /FT /Tx /T ({name}) /Rect [20 {y} 180 {}] /P 3 0 R /F 4 {aa} >>", y + 20)
+    };
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R 5 0 R 6 0 R] /CO [6 0 R] /DA (/Helv 0 Tf 0 g) /DR << /Font << /Helv 7 0 R >> >> >> >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 300] >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /Annots [4 0 R 5 0 R 6 0 R] >>".to_string(),
+        text("a", 250, ""),
+        text("b", 220, ""),
+        text("total", 190, "/AA << /C << /S /JavaScript /JS (event.value = Number\\(getField('a').value\\) + Number\\(getField('b').value\\);) >> >>"),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".to_string(),
+    ];
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, o) in objs.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+    }
+    let xref = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for o in offsets {
+        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
+    out
+}
+
+/// A person in the room's people list.
+fn person(participant: u32) -> serde_json::Value {
+    let nil = "00000000-0000-0000-0000-000000000000";
+    serde_json::json!({"participant":participant,"client":nil,"user":nil,"name":format!("P{participant}"),"can_edit":true,"connected":true})
+}
+
+/// A live window in the room on the stored file `base`, the room naming `people`.
+#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+fn joined_on(folder: &Folder, server: &Server, app: PdfCraftApp, base: &[u8], people: &[u32]) -> Joining {
+    let mut w = joining_on(folder, Some(server), None, app, base);
+    w.until("the join", Joining::heard_join);
+    w.answer_join_with("new", people);
+    w.until("live", |w| w.host().state() == LiveState::Live { view_only: false });
+    w.window.run_steps(2);
+    w
+}
+
+impl Joining {
+    /// The room's answer to a join placed `place`, naming `people`.
+    fn answer_join_with(&self, place: &str, people: &[u32]) {
+        let joined = serde_json::json!({
+            "type":"live_joined", "session":"00000000-0000-0000-0000-00000000005e", "participant":3,
+            "place":{"is":place}, "can_edit":true, "heartbeat_ms":60_000, "people":people.iter().map(|p| person(*p)).collect::<Vec<_>>()
+        });
+        let catchup = serde_json::json!({"type":"catchup","base":0,"revision":"r1","from":0,"head":0});
+        let mut room = self.fakes.room.lock().unwrap();
+        room.incoming.push_back(Some(joined.to_string()));
+        room.incoming.push_back(Some(catchup.to_string()));
+    }
+
+    /// The room passes on participant `participant`'s change at `seq`, made having seen nothing.
+    fn hear_entry(&self, seq: u64, participant: u32, payload: &str) {
+        let entry = serde_json::json!({
+            "seq":seq, "at_ms":1_795_219_200_000_i64, "seed":7, "kind":"change", "participant":participant,
+            "client":format!("00000000-0000-4000-8000-{participant:012}"), "local":1, "seen":0, "payload":payload, "cancelled":false});
+        let frame = format!(r#"{{"type":"entry","entry":{entry}}}"#);
+        self.fakes.room.lock().unwrap().incoming.push_back(Some(frame));
+    }
+
+    /// Waits until `done` holds of the app as its frames see it: with the room's document lent.
+    fn until_shown(&mut self, what: &str, done: impl Fn(&PdfCraftApp) -> bool) {
+        for _ in 0..600 {
+            self.window.run_steps(1);
+            if self.inside(|app, _| done(app)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("timed out waiting for {what}; {:?}", self.host().state());
+    }
+
+    fn joins_heard(&self) -> usize {
+        self.fakes.room.lock().unwrap().heard.iter().filter(|frame| frame.contains("live_join")).count()
+    }
+
+    fn room(&self) -> &super::room::Room {
+        self.host().room.as_ref().expect("a room")
+    }
+}
+
+/// The shown document's comments.
+fn comments(app: &PdfCraftApp) -> Vec<String> {
+    let Some(doc) = app.views.first().and_then(|view| app.session.get(view.id)) else { return Vec::new() };
+    doc.info.annotations.iter().filter_map(|a| a.contents.clone()).collect()
+}
+
+/// The shown document's value of field `name`.
+fn field(app: &PdfCraftApp, name: &str) -> Vec<String> {
+    let Some(doc) = app.views.first().and_then(|view| app.session.get(view.id)) else { return Vec::new() };
+    doc.form.iter().find(|f| f.name == name).map(|f| f.value.clone()).unwrap_or_default()
+}
+
+/// Someone else's comment shows in the window, and nothing of the window's goes out for it.
+#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+#[test]
+fn remote_annotation_appears() {
+    let folder = Folder::new("remote");
+    let Claim::Primary(server) = folder.claim_live() else { panic!("the first claim") };
+    let mut w = joined(&folder, &server);
+    let (payloads, _) = others_edits(PDF, 2, vec![note("From Ann")]);
+    w.hear_entry(1, 2, &payloads[0]);
+    w.until_shown("the comment", |app| comments(app).iter().any(|c| c == "From Ann"));
+    w.linger();
+    assert_eq!(w.entries(), 0, "nothing of this window's goes out");
+    assert_eq!(std::fs::read(&folder.live).unwrap(), PDF, "the local file is not written");
+}
+
+/// Two people fill a field each at once: the window, the lowest editor in the room, sends what
+/// the form calculates from both, once.
+#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+#[test]
+fn form_calculation_is_submitted_once() {
+    let folder = Folder::new("calc");
+    let Claim::Primary(server) = folder.claim_live() else { panic!("the first claim") };
+    let form = sum_form();
+    let mut w = joined_on(&folder, &server, test_app(), &form, &[3, 5, 6]);
+    let fill = |name: &str, value: &str| Edit::SetFieldValue { name: name.into(), value: FieldValue::Text(value.into()) };
+    let (ann, _) = others_edits(&form, 5, vec![fill("a", "2")]);
+    let (ben, _) = others_edits(&form, 6, vec![fill("b", "3")]);
+    w.hear_entry(1, 5, &ann[0]);
+    w.hear_entry(2, 6, &ben[0]);
+    w.until("the calculation", |w| w.entries() == 1);
+    w.until_shown("the total", |app| field(app, "total") == ["5"]);
+    w.linger();
+    assert_eq!(w.entries(), 1, "sent once");
+}
+
+/// A file attached here goes to the room as live media before its change; a file someone else
+/// attached is fetched from the room and filled in.
+#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+#[test]
+fn media_put_and_get_round_trip() {
+    let folder = Folder::new("media");
+    let Claim::Primary(server) = folder.claim_live() else { panic!("the first claim") };
+    let mut w = joined(&folder, &server);
+    assert!(w.inside(|app, ctx| app.apply_edit(ctx, attachment(noise(100 * 1024, 1)))));
+    w.until("the change in the room", |w| w.entries() == 1);
+    assert_eq!(w.fakes.transfer.media.lock().unwrap().len(), 1, "its data went first");
+    let (payloads, media) = others_edits(PDF, 2, vec![attachment(noise(100 * 1024, 2))]);
+    let (hash, bytes) = media.into_iter().next().expect("the other file travels as live media");
+    w.fakes.transfer.media.lock().unwrap().insert(hash.clone(), bytes);
+    w.hear_entry(1, 2, &payloads[0]);
+    w.until("the fetch", |w| w.fakes.transfer.gets.lock().unwrap().contains(&hash));
+    w.until("filled in", |w| w.room().seat().editor().is_some_and(|editor| editor.missing_media().is_empty()));
+    assert_eq!(w.fakes.transfer.gets.lock().unwrap().len(), 1, "fetched once");
+}
+
+/// A signer this person trusts shows as trusted in the room's document too (D598), as in their
+/// own windows.
+#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+#[test]
+fn signed_pdf_opens_with_desktop_trust_store_in_room() {
+    let folder = Folder::new("signed");
+    let Claim::Primary(server) = folder.claim_live() else { panic!("the first claim") };
+    let p12 = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/sign/tests/data/ec-p256.p12")).unwrap();
+    let digital_id = pdfcraft_engine::sign::pkcs12::open(&p12, "test").unwrap();
+    // After the test certificate's start date (2026-10-02).
+    let mut signing = pdfcraft_engine::Session::new().with_clock(|| 1_795_000_000);
+    let id = signing.open("form.pdf", None, Arc::new(PDF.to_vec()), None).unwrap();
+    let options = pdfcraft_engine::SignOptions { page: 0, rect: Some([20.0, 20.0, 180.0, 60.0]), ..pdfcraft_engine::SignOptions::default() };
+    let signed = signing.sign(id, &digital_id, options).unwrap().to_vec();
+    let mut app = test_app();
+    app.apply_trusted_certificates(vec![digital_id.certificate.clone()]);
+    let mut w = joined_on(&folder, &server, app, &signed, &[]);
+    let status =
+        |app: &PdfCraftApp| app.views.first().and_then(|view| app.session.get(view.id)).and_then(|doc| doc.signatures.first().map(|s| s.status));
+    w.until_shown("the room's document", |app| status(app).is_some());
+    assert_eq!(w.inside(|app, _| status(app)), Some(SignatureStatus::Valid), "the signer is trusted here");
+}
+
+/// Requests from agents run inside the window's frames, so they reach the room's document, not the
+/// local copy left behind it. (A live window starts no control server; this is the channel an
+/// agent of this window would use.)
+#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+#[test]
+fn background_tasks_see_the_live_session() {
+    let folder = Folder::new("agents");
+    let Claim::Primary(server) = folder.claim_live() else { panic!("the first claim") };
+    let (requests, received) = std::sync::mpsc::channel();
+    let mut app = test_app();
+    app.attach_control(craft::automation::ControlChannel::new(received), None);
+    let mut w = joined_with(&folder, &server, app);
+    let (request, reply) = craft::automation::ControlRequest::new("ui.command", serde_json::json!({"id":"page.rotate"}));
+    requests.send(request).unwrap();
+    let mut answer = None;
+    for _ in 0..600 {
+        w.window.run_steps(1);
+        if let Ok(value) = reply.try_recv() {
+            answer = Some(value);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let answer = answer.expect("the request is answered");
+    assert!(answer.get("error").is_none(), "{answer}");
+    w.until("the change in the room", |w| w.entries() == 1);
+    assert_eq!(std::fs::read(&folder.live).unwrap(), PDF, "the local file is not written");
+}
+
+/// A crash note an earlier run left in the desktop's data folder is read when the window joins
+/// again; a change the room never confirmed is kept across a dropped connection and sent again
+/// once the room is back. (`live-seat` keeps only the applying position across a process restart,
+/// not unsent changes: closing with any asks first.)
+#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+#[test]
+fn unsent_entries_survive_restart_and_return() {
+    let folder = Folder::new("restart");
+    let Claim::Primary(server) = folder.claim_live() else { panic!("the first claim") };
+    let notes = super::notes::FileNotes::in_data_folder(folder.dir.clone());
+    live_seat::CrashNotes::write(&notes, &live_seat::crash_note_key("pdfcraft", DOC), "7");
+    let mut w = joined(&folder, &server);
+    assert_eq!(w.room().seat().crashed_at(), Some(7), "the earlier run's note is read");
+    assert!(w.rotate());
+    w.until("the change in the room", |w| w.entries() == 1);
+    // The connection drops before the room confirms it.
+    w.fakes.room.lock().unwrap().incoming.push_back(None);
+    w.until("retrying", |w| w.host().state() == LiveState::Retrying);
+    assert!(w.inside(|app, _| app.first_dirty().is_some()), "closing now asks");
+    w.room().retry();
+    w.until("the second join", |w| w.joins_heard() == 2);
+    w.answer_join_with("kept", &[]);
+    w.until("the change returns", |w| w.entries() == 2);
+    w.until("live again", |w| w.host().state() == LiveState::Live { view_only: false });
+}
+
+/// The room's thread dies before the room confirmed a change: the window counts the change as
+/// lost, asks on close, and its Save says it is no longer live.
+#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+#[test]
+fn a_dead_room_thread_keeps_what_the_room_never_confirmed() {
+    let folder = Folder::new("dead");
+    let Claim::Primary(server) = folder.claim_live() else { panic!("the first claim") };
+    let mut w = joined(&folder, &server);
+    assert!(w.rotate());
+    w.until("the change in the room", |w| w.entries() == 1);
+    w.fakes.room.lock().unwrap().incoming.push_back(Some(KILL_THREAD.to_string()));
+    w.until("ended", |w| w.host().strip_view().text == strip::ENDED);
+    w.linger();
+    assert!(w.app().first_dirty().is_some(), "the unconfirmed change is asked about on close");
+    assert_eq!(w.save(), Some(false));
+    w.until("the reason", |w| w.told(NO_LONGER_LIVE));
+    assert_eq!(std::fs::read(&folder.live).unwrap(), PDF);
 }
 
 /// Every file under `dir`.

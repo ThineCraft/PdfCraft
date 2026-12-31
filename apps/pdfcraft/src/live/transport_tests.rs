@@ -85,6 +85,9 @@ impl Drop for FakePipe {
     }
 }
 
+/// A "frame" that makes the stand-in socket panic on the room's thread.
+pub(super) const KILL_THREAD: &str = "\u{0}kill the room's thread";
+
 /// The stand-in room: what it sends (`None` closes), what it heard, and the passes it was given.
 #[derive(Default)]
 pub(super) struct RoomState {
@@ -124,6 +127,8 @@ impl Conn for FakeConn {
     fn recv(&mut self) -> Recv {
         let next = self.room.lock().unwrap().incoming.pop_front();
         match next {
+            // The room's thread dies here, as a bug in it would make it.
+            Some(Some(frame)) if frame == KILL_THREAD => panic!("the room's thread stops"),
             Some(Some(frame)) => Recv::Frame(frame),
             Some(None) => Recv::Closed { clean: true },
             None => {
@@ -145,6 +150,10 @@ pub(super) struct FakeTransfer {
     fail: bool,
     /// The stored file a base is fetched as; "base" when unset.
     pub(super) base_file: Option<Vec<u8>>,
+    /// Live media the room keeps, by hash: what was put, and what the window's tests gave it.
+    pub(super) media: Mutex<std::collections::HashMap<String, Vec<u8>>>,
+    /// The hashes asked for, in order.
+    pub(super) gets: Mutex<Vec<String>>,
 }
 
 impl FakeTransfer {
@@ -180,12 +189,16 @@ impl Transfer for FakeTransfer {
     fn hash(&self, room: &Room, _: &HashJob) -> Result<(), TransferError> {
         self.check(room)
     }
-    fn media_put(&self, room: &Room, _: &str, _: &str, _: &[u8]) -> Result<(), TransferError> {
-        self.check(room)
-    }
-    fn media_get(&self, room: &Room, _: &str) -> Result<Option<Vec<u8>>, TransferError> {
+    fn media_put(&self, room: &Room, sha256: &str, _: &str, bytes: &[u8]) -> Result<(), TransferError> {
         self.check(room)?;
-        Ok(Some(b"picture".to_vec()))
+        self.media.lock().unwrap().insert(sha256.to_string(), bytes.to_vec());
+        Ok(())
+    }
+    fn media_get(&self, room: &Room, sha256: &str) -> Result<Option<Vec<u8>>, TransferError> {
+        self.check(room)?;
+        self.gets.lock().unwrap().push(sha256.to_string());
+        // What the room keeps; a picture of its own for anything else.
+        Ok(Some(self.media.lock().unwrap().get(sha256).cloned().unwrap_or_else(|| b"picture".to_vec())))
     }
 }
 

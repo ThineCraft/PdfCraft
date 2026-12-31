@@ -1,6 +1,7 @@
 use super::{
-    Arc, DocId, Document, EditError, Keys, OpenError, RecoverySnapshot, RenderPool, SaveOptions, Session, SignOptions, StatusCaptions, TrustStore,
-    display_bytes, display_config, editor_signatures, guard, render_threads, writable, write_full, write_incremental, xfa_sync_datasets,
+    Arc, DocId, Document, EditError, Keys, OpenError, RecoverySnapshot, RenderPool, SaveOptions, Session, SignOptions, SignatureSetup,
+    StatusCaptions, TrustStore, display_bytes, display_config, editor_signatures, guard, render_threads, writable, write_full, write_incremental,
+    xfa_sync_datasets,
 };
 
 impl Session {
@@ -264,6 +265,27 @@ impl Session {
         change(&mut trust);
         self.trust = Arc::new(trust);
         self.revalidate_signatures();
+    }
+
+    /// What this session judges and draws signatures with: its trust store and status captions.
+    pub fn signature_setup(&self) -> SignatureSetup {
+        SignatureSetup { trust: self.trust.clone(), captions: self.captions.clone() }
+    }
+
+    /// Judge and draw signatures as `setup` says, as the session it came from does: a session
+    /// opened for a live room's file shows the same verdicts as the person's own windows. Trust
+    /// alone is not an edit.
+    pub fn use_signature_setup(&mut self, setup: &SignatureSetup) {
+        if !Arc::ptr_eq(&self.captions, &setup.captions) {
+            self.captions = setup.captions.clone();
+            for doc in &mut self.docs {
+                Self::draw_captions(doc, self.captions.clone());
+            }
+        }
+        if !Arc::ptr_eq(&self.trust, &setup.trust) {
+            self.trust = setup.trust.clone();
+            self.revalidate_signatures();
+        }
     }
 
     /// Replace the trusted certificates (see [`Session::update_trust`]).

@@ -27,6 +27,13 @@ mod live;
 mod save;
 mod view;
 
+/// What a session judges and draws signatures with ([`Session::signature_setup`]): cheap to copy.
+#[derive(Clone)]
+pub struct SignatureSetup {
+    pub(crate) trust: Arc<TrustStore>,
+    pub(crate) captions: Arc<StatusCaptions>,
+}
+
 #[derive(Default)]
 pub struct Session {
     pub(crate) docs: Vec<Document>,

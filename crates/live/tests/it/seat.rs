@@ -70,6 +70,46 @@ fn opening() -> (LiveSeat<PdfSeatAdapter>, Json) {
     (seat, join)
 }
 
+/// A host's session setup (D598) runs on every base the seat opens, the room's own checkpoint
+/// included, and changes nothing the room compares (D597).
+#[test]
+fn session_setup_runs_on_every_base_and_leaves_checkpoints_alone() {
+    let key = pdfcraft_sign::PrivateKey::generate_p256().expect("a key");
+    let from = pdfcraft_sign::Time { year: 2026, month: 1, day: 1, hour: 0, minute: 0, second: 0 };
+    let name = pdfcraft_sign::Name::build("Trusted on this desktop", "", "", "", "");
+    let certificate = pdfcraft_sign::Certificate::self_signed(&name, &key, from, 1, &[1]).expect("a certificate");
+    let mut trusted = pdfcraft_engine::Session::new();
+    trusted.set_trusted_certificates(vec![certificate]);
+    let setup = trusted.signature_setup();
+    let mut ours = PdfSeatAdapter::new("doc-1").with_session_setup(Box::new(move |session| session.use_signature_setup(&setup)));
+    let mut plain = PdfSeatAdapter::new("doc-1");
+    let file = blank();
+    let checkpoint = {
+        let editor = plain.load_base(live_seat::BaseKind::File { bytes: &file }).unwrap();
+        plain.checkpoint(Agreed::Editor(&editor), Seq(0)).unwrap()
+    };
+    let base = |kind: usize| match kind {
+        0 => live_seat::BaseKind::Empty,
+        1 => live_seat::BaseKind::File { bytes: &file },
+        _ => live_seat::BaseKind::Checkpoint {
+            bytes: &checkpoint.bytes,
+            session_data: &checkpoint.session_data,
+            stamp: Stamp { at_ms: 0, seed: 0 },
+            compact: false,
+        },
+    };
+    for kind in 0..3 {
+        let editor = ours.load_base(base(kind)).unwrap();
+        assert_eq!(editor.session().trusted_certificates().len(), 1, "the host's trust store is in the room's session");
+        let mine = ours.checkpoint(Agreed::Editor(&editor), Seq(0)).unwrap();
+        let editor = plain.load_base(base(kind)).unwrap();
+        assert!(editor.session().trusted_certificates().is_empty());
+        let theirs = plain.checkpoint(Agreed::Editor(&editor), Seq(0)).unwrap();
+        assert!(mine.bytes == theirs.bytes && mine.session_data == theirs.session_data, "the same checkpoint");
+        assert_eq!(mine.entered, theirs.entered);
+    }
+}
+
 #[test]
 fn join_names_engine_id() {
     let (_, join) = opening();

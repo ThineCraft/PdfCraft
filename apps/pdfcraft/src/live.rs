@@ -186,7 +186,8 @@ impl LiveHost {
             self.release(app);
             return;
         }
-        self.room = Some(Room::start(target.address.clone(), ctx, connection));
+        // The room's document is judged with this person's trust store, as their own windows judge it.
+        self.room = Some(Room::start(target.address.clone(), ctx, connection, app.session.signature_setup()));
     }
 
     /// The window's clock, in milliseconds since it opened.
