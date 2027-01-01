@@ -157,7 +157,8 @@ impl PdfCraftApp {
     /// Returns false while the save/discard/cancel questions need a decision, or while an OCR
     /// review is still to be accepted or rejected. A hosted page's host closes it, never the app.
     pub(crate) fn request_quit(&mut self, ctx: &egui::Context) -> bool {
-        if self.files_locked {
+        // A hosted page's host ends it; a live file's window quits through the close question.
+        if self.files_locked && !self.live_window {
             return false;
         }
         if self.hold_for_any_ocr_review() {

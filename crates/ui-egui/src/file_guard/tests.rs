@@ -102,3 +102,38 @@ fn a_live_window_keeps_its_documents_tab() {
     app.request_close_tab(&ctx, 0);
     assert!(app.views.is_empty(), "an ordinary window closes it");
 }
+
+/// A room holding a change of this person's it has not confirmed.
+struct Unconfirmed;
+
+impl LiveLink for Unconfirmed {
+    fn may_edit(&self) -> bool {
+        true
+    }
+    fn unsaved(&self) -> bool {
+        true
+    }
+    fn submit(&self, _: &mut Session, _: DocId, _: Edit) -> Result<(), LiveRefusal> {
+        Ok(())
+    }
+    fn history(&self, _: &mut Session, _: DocId, _: bool) -> Result<(), LiveRefusal> {
+        Ok(())
+    }
+    fn others(&self) -> Vec<OtherPlace> {
+        Vec::new()
+    }
+    fn holds(&self) -> Vec<HeldMark> {
+        Vec::new()
+    }
+    fn set_presence(&self, _: Option<String>) {}
+}
+
+/// File › Quit works in a live file's window, through the same close question as closing it.
+#[test]
+fn quit_in_a_live_window_asks_as_closing_does() {
+    let (mut app, ctx) = live_window();
+    assert!(!app.locked_out(crate::menus::QUIT), "Quit is not greyed");
+    app.live = Some(Box::new(Unconfirmed));
+    assert!(!app.request_quit(&ctx), "held for the question");
+    assert!(app.dialogs.is_open::<craft::ui::dialog::UnsavedChangesDialog>(), "the close question is asked");
+}

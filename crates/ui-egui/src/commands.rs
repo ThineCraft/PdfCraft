@@ -319,10 +319,13 @@ impl PdfCraftApp {
     }
 
     /// Whether `id` opens, creates or closes a document, which a hosted page refuses
-    /// (`files_locked`): it keeps the one its host gave it.
+    /// (`files_locked`): it keeps the one its host gave it. A live file's window is a window of
+    /// its own, so its Quit stays: it asks as closing the window does.
     pub(crate) fn locked_out(&self, id: &str) -> bool {
         self.files_locked
-            && (matches!(id, "file.open" | "file.open_recent" | "file.close" | "file.close_all" | crate::menus::QUIT) || id.starts_with("create."))
+            && (matches!(id, "file.open" | "file.open_recent" | "file.close" | "file.close_all")
+                || (id == crate::menus::QUIT && !self.live_window)
+                || id.starts_with("create."))
     }
 
     /// Whether the registered command `id` can run now, as its menu item shows it.
