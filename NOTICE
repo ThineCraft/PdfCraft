@@ -131,3 +131,4 @@ The original is https://github.com/storytold/pdfcraft; this version is not made 
 - In the ThineCraft desktop bundle, Save in the close question of a live window whose room has ended asks where to keep a copy instead of refusing, never writes the live file, and the window then closes with nothing unsaved (apps/pdfcraft, crates/ui-egui) (2026-12-31)
 - In the ThineCraft desktop bundle, the 15-second join limit starts once the live file's local document is open, so typing the password of a protected copy does not end the join (apps/pdfcraft) (2026-12-31)
 - In the ThineCraft desktop bundle, File > Quit works in a live file's window and asks the same close question as closing it (crates/ui-egui) (2026-12-31)
+- The live strip says "Not live: DriveCraft is not running." when DriveCraft did not answer and could not be started, as WordCraft's does (apps/pdfcraft/src/live/strip.rs) (2026-12-31)

@@ -5,7 +5,7 @@
 
 use live_seat::PagePerson;
 
-use super::pipe::PassError;
+use super::pipe::{PassError, PipeError};
 use super::socket::End;
 
 /// The window shows the local copy, read-only, until it joins or gives up.
@@ -24,6 +24,7 @@ pub const UNREACHABLE: &str = "Not live: ShareCraft could not be reached.";
 pub const SYNC_OFF: &str = "Not live: desktop sync is off for this site.";
 pub const UNKNOWN_FILE: &str = "Not live: DriveCraft does not sync this file.";
 pub const KEPT_FAILING: &str = "Not live: the connection to ShareCraft kept failing.";
+pub const NO_DRIVECRAFT: &str = "Not live: DriveCraft is not running.";
 pub const WENT_WRONG: &str = "Not live: something went wrong.";
 
 /// Why the file is not live.
@@ -36,6 +37,8 @@ pub enum Why {
     SyncOff,
     UnknownFile,
     KeptFailing,
+    /// DriveCraft did not answer: it is not running and could not be started.
+    NoDriveCraft,
     Other,
 }
 
@@ -48,6 +51,7 @@ impl Why {
             Self::SyncOff => SYNC_OFF,
             Self::UnknownFile => UNKNOWN_FILE,
             Self::KeptFailing => KEPT_FAILING,
+            Self::NoDriveCraft => NO_DRIVECRAFT,
             Self::Other => WENT_WRONG,
         }
     }
@@ -74,7 +78,11 @@ impl LiveState {
             End::NoPass(PassError::UnknownFile) => Why::UnknownFile,
             End::SyncOff => Why::SyncOff,
             End::Repeated => Why::KeptFailing,
-            End::NoPass(PassError::Other | PassError::WrongOrigin | PassError::Pipe) | End::NoPipe(_) | End::CannotOpen | End::Removed => Why::Other,
+            End::NoPipe(PipeError::NotRunning) => Why::NoDriveCraft,
+            End::NoPass(PassError::Other | PassError::WrongOrigin | PassError::Pipe)
+            | End::NoPipe(PipeError::WrongOwner | PipeError::Unavailable)
+            | End::CannotOpen
+            | End::Removed => Why::Other,
         })
     }
 

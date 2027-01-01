@@ -474,11 +474,14 @@ fn each_end_reason_has_its_own_strip_text() {
     assert_eq!(text(End::NoPass(PassError::UnknownFile)), "Not live: DriveCraft does not sync this file.");
     assert_eq!(text(End::Repeated), "Not live: the connection to ShareCraft kept failing.");
     assert_eq!(text(End::WrongVersion), strip::WRONG_VERSION);
+    // DriveCraft did not answer: it is not running and could not be started.
+    assert_eq!(text(End::NoPipe(PipeError::NotRunning)), "Not live: DriveCraft is not running.");
     for other in [
         End::NoPass(PassError::Other),
         End::NoPass(PassError::Pipe),
         End::NoPass(PassError::WrongOrigin),
-        End::NoPipe(PipeError::NotRunning),
+        End::NoPipe(PipeError::WrongOwner),
+        End::NoPipe(PipeError::Unavailable),
         End::CannotOpen,
         End::Removed,
     ] {
