@@ -1073,6 +1073,40 @@ fn gives_up_joining_after_15_seconds_and_gives_up_its_claims() {
     assert!(matches!(folder.claim_live(), Claim::Primary(_)));
 }
 
+/// The live file's local copy, protected by the open password `pw`.
+fn protected_pdf() -> Vec<u8> {
+    let mut session = Session::new();
+    let id = session.open("live.pdf", None, Arc::new(PDF.to_vec()), None).unwrap();
+    session.apply(id, Edit::Protect(pdfcraft_engine::Protection { open_password: Some("pw".into()), ..Default::default() })).unwrap();
+    session.save_bytes(id).unwrap().as_ref().clone()
+}
+
+/// The join is timed from when the local document is open: a person slow to type the password of
+/// a protected copy is not told that ShareCraft could not be reached.
+#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+#[test]
+fn the_join_is_timed_from_the_open_document_not_the_password_question() {
+    let folder = Folder::new("password");
+    std::fs::write(&folder.live, protected_pdf()).unwrap();
+    let Claim::Primary(server) = folder.claim_live() else { panic!("the first claim") };
+    let mut w = joining(&folder, Some(&server), None);
+    w.until("the password question", |w| w.app().password_prompt.is_some());
+    w.clock.store(20_000, Ordering::SeqCst);
+    w.linger();
+    assert_eq!(w.host().state(), LiveState::Joining, "still joining while the password is typed");
+    assert!(w.app().files_locked, "and read-only");
+    let ctx = w.window.ctx.clone();
+    w.window.state_mut().app.submit_password(&ctx, Some("pw".into()));
+    w.until("the document", |w| !w.app().views.is_empty());
+    w.linger();
+    w.clock.store(34_000, Ordering::SeqCst);
+    w.linger();
+    assert_eq!(w.host().state(), LiveState::Joining, "the wait began with the open document");
+    w.clock.store(35_000, Ordering::SeqCst);
+    w.until("unlocked", |w| !w.app().files_locked);
+    w.not_live(LiveState::NotLive(Why::Unreachable), strip::UNREACHABLE);
+}
+
 /// A window that is alone (no single-instance socket) joins nothing: it could not keep other
 /// windows off the file. It says so, asks DriveCraft for nothing, and is ordinary.
 #[test]

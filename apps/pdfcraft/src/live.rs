@@ -252,6 +252,11 @@ impl LiveHost {
         }
         let now = self.clock_ms();
         let Some(room) = &mut self.room else { return };
+        // The join is timed from the open document: a person typing a protected copy's password
+        // is not told ShareCraft could not be reached.
+        if app.views.is_empty() {
+            room.wait_for_document();
+        }
         room.pump(now);
         if room.mode() == Mode::Joined && app.live_save.is_none() {
             // In the room: Save goes there, and the window's own file is never written.

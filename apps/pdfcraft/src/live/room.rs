@@ -441,6 +441,12 @@ impl Room {
         }
     }
 
+    /// The local document is not open yet (its password is being asked for, say): joining is
+    /// timed from the first pump after it opens.
+    pub fn wait_for_document(&mut self) {
+        self.since_ms = None;
+    }
+
     /// Once per frame, before the app runs, minimised or not: the room's events go to the seat
     /// and the seat's messages to the room.
     pub fn pump(&mut self, now_ms: u64) {
