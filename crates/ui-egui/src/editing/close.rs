@@ -299,6 +299,17 @@ impl PdfCraftApp {
         // Bring the document forward: what's typed in its form is committed and saved with it,
         // and a field that rejects the value is shown where the user can fix it.
         self.active = Some(index);
+        // A live file's window whose room is over cannot save to the room, and must never write
+        // the live file: its Save keeps the work in a copy the person names, then the window
+        // closes with nothing unsaved.
+        if self.live_window && matches!(self.live_save, Some(crate::live::LiveSave::Ended)) {
+            let kept = move |app: &mut Self, ctx: &egui::Context| {
+                app.live_save = Some(crate::live::LiveSave::Kept);
+                app.guard_saved(ctx, doc);
+            };
+            self.save_then(ctx, index, SaveTarget::As, kept, move |app, ctx| app.guard_save_failed(ctx, doc));
+            return;
+        }
         // `save_then` returns false both for a save that waits for the user and for one that did
         // not start, so the failure end is its `failed` continuation, never the return value.
         self.save_then(ctx, index, SaveTarget::InPlace, move |app, ctx| app.guard_saved(ctx, doc), move |app, ctx| app.guard_save_failed(ctx, doc));
@@ -387,11 +398,14 @@ impl PdfCraftApp {
 mod tests {
     use std::sync::Arc;
 
-    use craft::host::{AppInfo, Host, ManualJobs, ScriptedFiles};
+    use craft::host::{AppInfo, Files, Host, ManualJobs, Picked, ScriptedFiles};
+    use craft::quit::CloseAnswer;
     use craft::ui::dialog::UnsavedChangesDialog;
     use craft::ui::shell::embed::CloseDecision;
+    use pdfcraft_engine::{DocId, Edit, Session};
 
     use crate::PdfCraftApp;
+    use crate::live::{HeldMark, LiveLink, LiveRefusal, LiveSave, OtherPlace};
 
     fn app() -> PdfCraftApp {
         let info = AppInfo { id: "pdfcraft", name: "PdfCraft", version: env!("CARGO_PKG_VERSION") };
@@ -416,5 +430,61 @@ mod tests {
         assert_eq!(app.close_requested(&egui::Context::default()), CloseDecision::Hold, "unsaved changes hold the close");
         assert!(app.dialogs.is_open::<UnsavedChangesDialog>(), "and the question is asked");
         assert_eq!(app.views.len(), 1);
+    }
+
+    /// The link of a live file's window whose room ended before it confirmed a change.
+    struct Lost;
+
+    impl LiveLink for Lost {
+        fn may_edit(&self) -> bool {
+            false
+        }
+        fn unsaved(&self) -> bool {
+            true
+        }
+        fn submit(&self, _: &mut Session, _: DocId, _: Edit) -> Result<(), LiveRefusal> {
+            Err(LiveRefusal::NotAvailable)
+        }
+        fn history(&self, _: &mut Session, _: DocId, _: bool) -> Result<(), LiveRefusal> {
+            Err(LiveRefusal::NotAvailable)
+        }
+        fn others(&self) -> Vec<OtherPlace> {
+            Vec::new()
+        }
+        fn holds(&self) -> Vec<HeldMark> {
+            Vec::new()
+        }
+        fn set_presence(&self, _: Option<String>) {}
+    }
+
+    /// A live file's window, over `files`, whose room is over with a change it never confirmed.
+    fn ended_live_window(files: &Arc<ScriptedFiles>) -> PdfCraftApp {
+        let info = AppInfo { id: "pdfcraft", name: "PdfCraft", version: env!("CARGO_PKG_VERSION") };
+        let host = Host::builder(info).jobs(Arc::new(ManualJobs::new())).files(files.clone()).build();
+        let mut app = PdfCraftApp::for_unit_tests_on(Arc::new(host));
+        let bytes = app.session.create_blank(200.0, 300.0, 1).unwrap();
+        app.open_bytes(&egui::Context::default(), "live.pdf", None, bytes.to_vec()).unwrap();
+        app.lock_live_file(Box::new(Lost));
+        app.host_doc = Some(app.views[0].id);
+        app.live_save = Some(LiveSave::Ended);
+        app
+    }
+
+    /// Save in the close question of a window whose room is over never writes the live file: it
+    /// asks where to keep a copy, and once the copy holds the work the window closes.
+    #[test]
+    fn the_close_questions_save_in_an_ended_live_window_keeps_a_copy() {
+        let ctx = egui::Context::default();
+        let files = Arc::new(ScriptedFiles::new());
+        let mut app = ended_live_window(&files);
+        assert_eq!(app.close_requested(&ctx), CloseDecision::Hold, "the lost change is asked about");
+        let copy = std::env::temp_dir().join("pdfcraft-ended-live-copy.pdf");
+        files.answer_next(Picked::Paths(vec![copy.clone()])).unwrap();
+        app.answer_close(&ctx, CloseAnswer::Save, false);
+        app.save_flow_pass(&ctx);
+        assert_eq!(files.written(), [copy], "a copy, and nothing else");
+        assert!(app.first_dirty().is_none(), "the copy holds the work");
+        assert!(matches!(app.live_save, Some(LiveSave::Kept)));
+        assert_eq!(app.close_requested(&ctx), CloseDecision::Close);
     }
 }

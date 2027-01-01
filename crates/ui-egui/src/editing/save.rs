@@ -218,7 +218,7 @@ impl PdfCraftApp {
         self.send_waiting_typing();
         let saved = match &self.live_save {
             Some(crate::live::LiveSave::Room(save)) => Some(save()),
-            Some(crate::live::LiveSave::Ended) => None,
+            Some(crate::live::LiveSave::Ended | crate::live::LiveSave::Kept) => None,
             // Not in the room (yet): there is nothing it could store.
             None => Some(false),
         };

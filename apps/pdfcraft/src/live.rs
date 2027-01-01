@@ -265,7 +265,10 @@ impl LiveHost {
             // DriveCraft may fetch a newer file under it, which a save would overwrite. What the
             // room never confirmed is only here now: closing asks, and Save As keeps a copy.
             self.ended.store(true, Ordering::SeqCst);
-            app.live_save = Some(LiveSave::Ended);
+            // Once the close question's Save kept the work in a copy, it stays kept.
+            if !matches!(app.live_save, Some(LiveSave::Kept)) {
+                app.live_save = Some(LiveSave::Ended);
+            }
             if let Some(finished) = room.take_finished() {
                 app.session = finished;
             }

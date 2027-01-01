@@ -1160,6 +1160,10 @@ impl PdfCraftApp {
     /// change the room may never get ([`crate::live::LiveLink::unsaved`]).
     pub(crate) fn has_unsaved_work(&self, index: usize) -> bool {
         if let Some(link) = self.live.as_ref() {
+            // The room is over and the close question's Save put the work in a copy.
+            if matches!(self.live_save, Some(crate::live::LiveSave::Kept)) {
+                return false;
+            }
             return link.unsaved() || self.live_typing.waiting.is_some() || self.has_unsaved_typing(index);
         }
         self.views.get(index).and_then(|v| self.session.get(v.id)).is_some_and(|doc| doc.dirty) || self.has_unsaved_typing(index)

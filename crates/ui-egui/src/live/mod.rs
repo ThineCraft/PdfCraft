@@ -33,6 +33,9 @@ pub enum LiveSave {
     Room(Box<dyn Fn() -> bool>),
     /// The room is over: the window is read-only on its copy, and Save writes nothing.
     Ended,
+    /// As [`Self::Ended`], and the close question's Save has kept this window's work in a copy
+    /// elsewhere: nothing here is left unsaved.
+    Kept,
 }
 
 /// Why the room did not take a change.
